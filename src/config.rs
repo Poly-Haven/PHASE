@@ -126,6 +126,23 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn a_debug_build_never_touches_the_installed_copys_config() {
+        // Sharing it means sharing Auth0's rotating refresh token, which logs the real
+        // app out from under whoever is using it.
+        let name = super::config_path()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        if cfg!(debug_assertions) {
+            assert_eq!(name, "config.debug.toml");
+        } else {
+            assert_eq!(name, "config.toml");
+        }
+    }
+
+    #[test]
     fn auth_tokens_default_to_empty_and_legacy_notion_token_is_ignored() {
         let cfg: super::Config = toml::from_str(
             r#"
@@ -218,8 +235,23 @@ pub fn app_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Where settings and Auth0 tokens live.
+///
+/// Debug builds get their own file. They already talk to a different backend
+/// (`auth::phase_api_base_url`), but the sharp edge is the tokens: Auth0 rotates the
+/// refresh token on every use, so a developer's build and the installed copy sharing one
+/// file means whichever refreshes second presents a token the other already spent, gets a
+/// 403, and throws an unasked-for browser login at whoever is using the real app — which
+/// then fails its callback when the developer's build is closed. Same reasoning as
+/// `AUTO_UPDATE_ENABLED`: a build from `cargo run` must not reach into the installation's
+/// state. The cost is logging the debug build in once, separately.
 pub fn config_path() -> Result<PathBuf> {
-    Ok(app_dir()?.join("config.toml"))
+    let name = if cfg!(debug_assertions) {
+        "config.debug.toml"
+    } else {
+        "config.toml"
+    };
+    Ok(app_dir()?.join(name))
 }
 
 pub fn log_path() -> Result<PathBuf> {

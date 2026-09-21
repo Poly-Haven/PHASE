@@ -17,6 +17,10 @@ Licensed **GPL-3.0-or-later** (see `LICENSE`); `NOTICE` records the LGPL-2.1 `ra
 - **Gotcha:** if the app is running it holds a lock on `target\debug\phase.exe`, so `cargo build` fails at link with `Access is denied (os error 5)`. Stop the process first (`Stop-Process -Name phase -Force`); compilation already succeeded if you see this.
 - Debug builds hit the backend at `http://localhost:3001/`; release builds hit `https://admin.polyhaven.com/` (`auth::phase_api_base_url`).
 - Runtime data in `%APPDATA%\phase\`: `config.toml` (+`.bak`), `phase.log`, `cache\thumbnails\`.
+  **Debug builds read and write `config.debug.toml` instead**, so a `cargo run` instance never
+  shares the installed copy's Auth0 tokens — Auth0 rotates the refresh token on use, so sharing
+  one file makes whichever instance refreshes second present a spent token, take a 403, and pop
+  a browser login at whoever is using the real app. Expect to log a debug build in separately.
 
 ## Architecture
 - `src/main.rs` — `eframe::run_native`; logging via `simplelog`; per-frame `update()` = `pump()` then `draw()`.
@@ -161,7 +165,7 @@ trusts, one bad file never aborts a run, nothing is dropped without being counte
 - **Admin** (`AppState::is_admin`, from the JWT role claim): admin-only HDRI context-menu scripts `Normalize`/`Render` (Python under `~/Poly Haven Dropbox/Assets/PH Utils/Scripts/HDRIs`).
 - **Updates** are silent and automatic (`updater.rs`): PHASE checks GitHub on startup and hourly, and installs anything newer straight over its own exe (`self_replace`) without asking — the running process is untouched, so the new version takes over on the next start. `staged_update` then drives a status-bar "click to restart" prompt, shown **only for a minor/major** bump; patches just turn up. Restarting is `restart_requested` → `draw` closes the window → `main::on_exit` relaunches, so the layout is still saved. `AUTO_UPDATE_ENABLED` disables all of this in debug builds, which would otherwise get a release binary written over `target\debug\phase.exe`.
 - **"What's new"** (`ui/changelog.rs`) shows the release notes for every version between `config.last_run_version` and the running one, on the first launch after an update (patches included). `last_run_version` is only recorded once the notes actually arrive, so an offline start retries rather than swallowing them — and a version GitHub has no release for (a local build) is never recorded at all. Notes are parsed by a small hand-rolled Markdown subset; see the release conventions below for what renders.
-- **Auth**: Auth0 PKCE browser login, callback `127.0.0.1:45873`; tokens stored (unencrypted) in `config.toml`, auto-refreshed (`auth::ensure_access_token`, 60s buffer).
+- **Auth**: Auth0 PKCE browser login, callback `127.0.0.1:45873`; tokens stored (unencrypted) in `config_path()` (`config.debug.toml` for debug builds), auto-refreshed (`auth::ensure_access_token`, 60s buffer). The refresh token **rotates on every use**, so two instances sharing one config file log each other out.
 - **API**: `GET api/phase/assets?type=`, `PATCH api/phase/assets/{page_id}/status`, `…/title`. HTTP via `reqwest::blocking`.
 
 ## Conventions
