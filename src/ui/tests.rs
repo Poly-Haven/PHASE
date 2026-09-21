@@ -214,16 +214,28 @@ fn needs_review_asset(slug: &str, author: &str) -> Asset {
     }
 }
 
-fn pump_validation(state: &mut super::AppState) {
+/// Pump until `done` reports true, or fail saying what it was waiting on.
+///
+/// These wait on real background threads doing filesystem work. A fixed fifty 5ms sleeps
+/// made them the flakiest tests in the suite: on a loaded machine the work simply had not
+/// finished inside a quarter of a second, and three of the four then fell through to an
+/// assertion about an empty cache that said nothing about why. A generous deadline costs
+/// nothing when things are healthy and names the culprit when they are not.
+fn pump_until(state: &mut super::AppState, what: &str, done: impl Fn(&super::AppState) -> bool) {
     let ctx = egui::Context::default();
-    for _ in 0..50 {
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    loop {
         state.pump(&ctx);
-        if state.validation_job.is_none() {
+        if done(state) {
             return;
         }
+        assert!(Instant::now() < deadline, "{what} did not finish");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    panic!("validation job did not finish");
+}
+
+fn pump_validation(state: &mut super::AppState) {
+    pump_until(state, "validation job", |s| s.validation_job.is_none());
 }
 
 fn wait_for_thumbnail_job(state: &super::AppState, key: &super::RowKey) {
@@ -467,13 +479,9 @@ fn transfer_estimate_uses_copy_plan_total_bytes() {
     std::fs::write(local_asset.join("staging").join("file.bin"), [1u8, 2, 3, 4]).unwrap();
 
     state.start_transfer_estimate(&key, super::TransferAction::PushAll, true);
-    for _ in 0..50 {
-        state.pump(&egui::Context::default());
-        if state.transfer_estimate_jobs.is_empty() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    pump_until(&mut state, "transfer estimate", |s| {
+        s.transfer_estimate_jobs.is_empty()
+    });
 
     assert_eq!(
         state
@@ -501,13 +509,9 @@ fn transfer_estimate_uses_staging_only_variant() {
     std::fs::write(prod_asset.join("staging").join("file.bin"), [9u8, 8, 7]).unwrap();
 
     state.start_transfer_estimate(&key, super::TransferAction::PullStagingOnly, true);
-    for _ in 0..50 {
-        state.pump(&egui::Context::default());
-        if state.transfer_estimate_jobs.is_empty() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    pump_until(&mut state, "transfer estimate", |s| {
+        s.transfer_estimate_jobs.is_empty()
+    });
 
     assert_eq!(
         state
@@ -684,13 +688,7 @@ fn folder_caches_rebuild_only_for_visible_assets() {
     state.author_filters = vec!["Alice".into()];
 
     state.rebuild_prod_folder_cache();
-    for _ in 0..50 {
-        state.pump(&egui::Context::default());
-        if state.prod_cache_rx.is_none() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    pump_until(&mut state, "prod folder cache", |s| s.prod_cache_rx.is_none());
     state.rebuild_local_folder_cache();
 
     let visible = super::RowKey {
@@ -1204,6 +1202,26 @@ fn notion_refresh_is_scheduled_periodically_and_backs_off_during_login() {
     assert_eq!(
         periodic_refresh_decision(now, now, true),
         PeriodicRefresh::BackOff
+    );
+}
+
+#[test]
+fn the_login_prompt_waits_to_be_asked_rather_than_opening_a_browser() {
+    // It used to call start_auth_login the moment it appeared, so any authentication
+    // failure — including a transient one — pulled a browser window in front of whatever
+    // the user was doing, and left a dead 127.0.0.1 callback behind if PHASE then closed.
+    let mut state = test_state();
+    state.token_prompt_open = true;
+
+    let texts = render_settled_text_shapes(&mut state);
+
+    assert!(
+        state.auth_rx.is_none() && state.auth_login.is_none(),
+        "drawing the prompt must not start a login on its own"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Log in"),
+        "the prompt should offer a login button; got {texts:?}"
     );
 }
 

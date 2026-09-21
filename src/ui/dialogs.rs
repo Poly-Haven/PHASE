@@ -77,10 +77,20 @@ pub fn token_prompt(state: &mut AppState, ctx: &egui::Context) {
     if !state.token_prompt_open {
         return;
     }
-    if state.auth_rx.is_none() && state.auth_login.is_none() {
-        state.start_auth_login();
-    }
-    let mut retry = false;
+    // Deliberately does not start the login itself. This prompt opens on any authentication
+    // failure, transient ones included, and yanking a browser in front of whatever the user
+    // was doing — without them asking for it — is worse than the cost of one click.
+    let in_flight = state.auth_rx.is_some() || state.auth_login.is_some();
+    let action_label = if state.auth_login.is_some() {
+        "Reopen login page"
+    } else if state.auth_rx.is_some() {
+        "Restart login"
+    } else {
+        "Log in"
+    };
+
+    let mut begin = false;
+    let mut reopen = false;
     let mut close = false;
     egui::Window::new("PHASE login required")
         .collapsible(false)
@@ -106,26 +116,33 @@ pub fn token_prompt(state: &mut AppState, ctx: &egui::Context) {
             } else if state.auth_rx.is_some() {
                 ui.label("Starting browser login...");
             } else {
-                ui.label("Login is not currently running.");
+                ui.label("Log in opens your browser to sign in with Poly Haven.");
             }
             ui.add_space(layout::DIALOG_SECTION_SPACING_MEDIUM);
             ui.horizontal(|ui| {
-                if ui.button("Restart login").clicked() {
-                    retry = true;
+                if ui.button(action_label).clicked() {
+                    if in_flight {
+                        reopen = true;
+                    } else {
+                        begin = true;
+                    }
                 }
                 if ui.button("Cancel").clicked() {
                     close = true;
                 }
             });
         });
-    if retry {
+    if begin {
+        state.start_auth_login();
+    } else if reopen {
         if let Some(login) = &state.auth_login {
             if let Err(err) = open::that(&login.auth_url) {
                 state.error_banner = Some(format!("Failed to open login page: {err}"));
             }
         } else {
+            // In flight but with no URL yet, so there is nothing to reopen: the thread is
+            // wedged before it got that far. Start it over rather than do nothing.
             state.auth_rx = None;
-            state.auth_login = None;
             state.start_auth_login();
         }
     } else if close {
