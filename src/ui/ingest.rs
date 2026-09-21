@@ -26,15 +26,29 @@ use raw_window_handle::HasWindowHandle;
 /// A card scan running in the background: walk the card, read the manifest, and work out
 /// what is left to do.
 pub struct ScanJob {
-    pub rx: Receiver<Prepared>,
-    /// Files examined so far, for the loading text on a card with thousands of them.
+    pub rx: Receiver<ScanMsg>,
+    /// Files seen so far by the card walk, for the loading text before the count is known.
     pub scanned: Arc<AtomicUsize>,
 }
 
-pub struct Prepared {
-    pub scan: CardScan,
-    pub manifest: Manifest,
-    pub plans: Vec<Plan>,
+/// How many files a scan works out the state of before telling the UI.
+///
+/// Each one is a `stat` over SMB, a few milliseconds, so this is roughly a fifth of a
+/// second's work per update — often enough to look continuous, rare enough not to wake the
+/// UI thread for every individual file.
+const SCAN_BATCH: usize = 64;
+
+/// Progress from a scan. Deliberately two stages: the card walk takes a moment and the
+/// per-file checking takes far longer, and everything the screen needs to stop looking
+/// empty — the file count, the cameras, what is on the card — is known after the first.
+pub enum ScanMsg {
+    /// The card has been walked. The grid can be drawn now, as outlines.
+    Walked {
+        scan: Arc<CardScan>,
+        manifest: Box<Manifest>,
+    },
+    /// What a run of files turned out to need, starting at `from`.
+    Resolved { from: usize, plans: Vec<Plan> },
 }
 
 /// A manifest write running on a background thread.
@@ -122,8 +136,9 @@ impl AppState {
             card_signature: card.signature.clone(),
             root: PathBuf::from(format!("{}:\\", card.drive_letter)),
             dest_dir,
-            scan: CardScan::default(),
+            scan: Arc::new(CardScan::default()),
             states: Vec::new(),
+            scanned_upto: 0,
             busy_since: Vec::new(),
             errors: HashMap::new(),
             manifest: Manifest::default(),
@@ -152,12 +167,35 @@ impl AppState {
         let counter = scanned.clone();
         thread::spawn(move || {
             removable_media::suppress_no_media_dialogs();
-            let scan = scan::scan(&root, &counter);
+            let scan = Arc::new(scan::scan(&root, &counter));
             let manifest = Manifest::load(&dest_dir);
-            // Stat-ing the destination happens here too: on an SMB share that is thousands
-            // of round trips, which has no business on the UI thread.
-            let plans = job::prepare(&scan, &dest_dir, &manifest);
-            let _ = tx.send(Prepared { scan, manifest, plans });
+            // Hand the file list over before doing the slow part, so the screen can show
+            // the card's contents and an outline per file rather than a bare "scanning".
+            if tx
+                .send(ScanMsg::Walked {
+                    scan: scan.clone(),
+                    manifest: Box::new(manifest.clone()),
+                })
+                .is_err()
+            {
+                return;
+            }
+            // Stat-ing every destination: on an SMB share that is thousands of round
+            // trips, which has no business on the UI thread. Reported in batches so the
+            // grid fills in as it goes.
+            for (batch, files) in scan.files.chunks(SCAN_BATCH).enumerate() {
+                let plans = files
+                    .iter()
+                    .map(|file| job::plan_for(file, &dest_dir, &manifest))
+                    .collect();
+                let msg = ScanMsg::Resolved {
+                    from: batch * SCAN_BATCH,
+                    plans,
+                };
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
         });
         self.ingest_scans.insert(signature, ScanJob { rx, scanned });
     }
@@ -178,7 +216,11 @@ impl AppState {
         let Some(run) = self.ingest_runs.get(index) else {
             return;
         };
-        if run.started || run.scan.files.is_empty() {
+        // Mid-scan the states past `scanned_upto` are placeholders, so starting on them
+        // would re-copy files already sitting verified on the NAS. The header hides the
+        // button until the scan finishes; this keeps that a property of the operation
+        // rather than of one call site.
+        if run.started || run.scan.files.is_empty() || run.scanned_upto < run.scan.files.len() {
             return;
         }
 
@@ -333,34 +375,58 @@ impl AppState {
     fn pump_card_scans(&mut self) {
         let signatures: Vec<String> = self.ingest_scans.keys().cloned().collect();
         for signature in signatures {
-            let Some(prepared) = self
-                .ingest_scans
-                .get(&signature)
-                .and_then(|job| job.rx.try_recv().ok())
-            else {
+            let mut messages = Vec::new();
+            if let Some(job) = self.ingest_scans.get(&signature) {
+                while let Ok(msg) = job.rx.try_recv() {
+                    messages.push(msg);
+                }
+            }
+            if messages.is_empty() {
                 continue;
-            };
-            self.ingest_scans.remove(&signature);
+            }
             let Some(run) = self
                 .ingest_runs
                 .iter_mut()
                 .find(|run| run.card_signature == signature)
             else {
+                self.ingest_scans.remove(&signature);
                 continue;
             };
-            run.states = prepared.plans.iter().map(Plan::initial_state).collect();
-            run.busy_since = vec![None; run.states.len()];
-            run.manifest = prepared.manifest;
-            run.manifest.card_signature = run.card_signature.clone();
-            run.manifest.card_name = run.card_name.clone();
-            run.progress
-                .files_total
-                .store(prepared.scan.files.len(), Ordering::Relaxed);
-            run.progress.files_done.store(
-                run.states.iter().filter(|s| **s == FileState::Done).count(),
-                Ordering::Relaxed,
-            );
-            run.scan = prepared.scan;
+
+            for msg in messages {
+                match msg {
+                    ScanMsg::Walked { scan, manifest } => {
+                        // Everything is outlined until its batch lands: `scanned_upto` is
+                        // the watermark, so these placeholder states are never drawn.
+                        run.states = vec![FileState::Pending; scan.files.len()];
+                        run.busy_since = vec![None; scan.files.len()];
+                        run.scanned_upto = 0;
+                        run.manifest = *manifest;
+                        run.manifest.card_signature = run.card_signature.clone();
+                        run.manifest.card_name = run.card_name.clone();
+                        run.progress
+                            .files_total
+                            .store(scan.files.len(), Ordering::Relaxed);
+                        run.scan = scan;
+                    }
+                    ScanMsg::Resolved { from, plans } => {
+                        for (offset, plan) in plans.iter().enumerate() {
+                            if let Some(slot) = run.states.get_mut(from + offset) {
+                                *slot = plan.initial_state();
+                            }
+                        }
+                        run.scanned_upto = (from + plans.len()).min(run.states.len());
+                    }
+                }
+            }
+
+            if run.scanned_upto >= run.scan.files.len() {
+                run.progress.files_done.store(
+                    run.states.iter().filter(|s| **s == FileState::Done).count(),
+                    Ordering::Relaxed,
+                );
+                self.ingest_scans.remove(&signature);
+            }
         }
     }
 
@@ -634,12 +700,22 @@ fn ingest_progress(runs: &[CardRun], scans: &HashMap<String, ScanJob>) -> taskba
     if total > 0 {
         return taskbar::Progress::Fraction { done, total };
     }
-    // Walking a card and stat-ing thousands of destinations over SMB takes long enough to
-    // be worth showing, and at that point there is no total to show it against.
     if scans.is_empty() {
-        taskbar::Progress::None
-    } else {
-        taskbar::Progress::Indeterminate
+        return taskbar::Progress::None;
+    }
+    // Nothing is copying, but a scan is running, and stat-ing thousands of destinations
+    // over SMB takes long enough to be worth a bar of its own. Once the card has been
+    // walked there is a real total to count against; before that there is not.
+    let scanning: Vec<&CardRun> = runs
+        .iter()
+        .filter(|run| scans.contains_key(&run.card_signature) && !run.scan.files.is_empty())
+        .collect();
+    if scanning.is_empty() {
+        return taskbar::Progress::Indeterminate;
+    }
+    taskbar::Progress::Fraction {
+        done: scanning.iter().map(|run| run.scanned_upto as u64).sum(),
+        total: scanning.iter().map(|run| run.scan.files.len() as u64).sum(),
     }
 }
 
@@ -761,8 +837,13 @@ fn draw_card(
     );
 
     // Contents and cameras underneath.
+    // Two phases, because they take very different amounts of time. Walking the card is
+    // quick and until it finishes there is genuinely nothing to say; checking each file
+    // against the destination is thousands of SMB round trips, and by then the count, the
+    // cameras and the contents are all known, so the header fills in and only the
+    // checked-so-far number is still moving.
     let mut detail = Vec::new();
-    if scanning {
+    if scanning && run.scan.files.is_empty() {
         let examined = state
             .ingest_scans
             .get(&run.card_signature)
@@ -779,6 +860,13 @@ fn draw_card(
         }
         if let Some(skipped) = run.scan.skipped.describe() {
             detail.push(skipped);
+        }
+        if scanning {
+            detail.push(format!(
+                "Checking… {} / {}",
+                run.scanned_upto,
+                run.scan.files.len()
+            ));
         }
         let failed = run.failed_count();
         if failed > 0 {
@@ -1005,6 +1093,17 @@ fn draw_grid(ui: &mut egui::Ui, run: &CardRun, rect: egui::Rect) {
         let square = cell_rect(index);
         if square.bottom() > rect.bottom() {
             break;
+        }
+        // Still being worked out. Drawn as an outline so the shape and scale of the card
+        // are visible immediately, and the scan can be watched filling them in, rather
+        // than the screen sitting blank behind the word "scanning".
+        if index >= run.scanned_upto {
+            painter.rect_stroke(
+                square,
+                layout::INGEST_CELL_ROUNDING,
+                egui::Stroke::new(1.0, colors::TEXT_DISABLED),
+            );
+            continue;
         }
         let mut color = state_color(*file_state);
         if file_state.is_busy() {
@@ -1354,8 +1453,9 @@ mod tests {
             card_signature: "sig".into(),
             root: PathBuf::from("F:\\"),
             dest_dir: dest_dir.to_path_buf(),
-            scan: CardScan::default(),
+            scan: Arc::new(CardScan::default()),
             states: Vec::new(),
+            scanned_upto: 0,
             busy_since: Vec::new(),
             errors: HashMap::new(),
             manifest,
@@ -1611,6 +1711,141 @@ mod tests {
         state.finish_settled_cards();
 
         assert!(!state.ingest_finished);
+    }
+
+    fn scan_of(count: usize) -> Arc<CardScan> {
+        Arc::new(CardScan {
+            files: (0..count)
+                .map(|i| crate::ingest::scan::IngestFile {
+                    rel_path: PathBuf::from(format!("DCIM/100/IMG_{i}.NEF")),
+                    src_abs: PathBuf::from(format!("F:\\DCIM\\100\\IMG_{i}.NEF")),
+                    size: 10,
+                    mtime: 0,
+                })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    /// Wire a card up to a scan channel the test can feed by hand.
+    fn state_with_scan(files: usize) -> (AppState, std::sync::mpsc::Sender<ScanMsg>) {
+        let mut state = crate::ui::tests::test_state();
+        let mut run = run_with_one_entry(std::path::Path::new("dest"));
+        run.card_signature = "sig".into();
+        run.manifest = Manifest::default();
+        state.ingest_runs.push(run);
+
+        let (tx, rx) = channel();
+        state.ingest_scans.insert(
+            "sig".to_string(),
+            ScanJob {
+                rx,
+                scanned: Arc::new(AtomicUsize::new(files)),
+            },
+        );
+        (state, tx)
+    }
+
+    #[test]
+    fn the_grid_is_sized_as_soon_as_the_card_is_walked() {
+        let (mut state, tx) = state_with_scan(5);
+        tx.send(ScanMsg::Walked {
+            scan: scan_of(5),
+            manifest: Box::new(Manifest::default()),
+        })
+        .unwrap();
+
+        state.pump_card_scans();
+
+        // Every file has a square, and none of them claims to know anything yet.
+        assert_eq!(state.ingest_runs[0].states.len(), 5);
+        assert_eq!(state.ingest_runs[0].scanned_upto, 0);
+        assert!(
+            state.ingest_scans.contains_key("sig"),
+            "the slow half of the scan is still running"
+        );
+    }
+
+    #[test]
+    fn resolved_batches_fill_the_grid_in_as_they_arrive() {
+        let (mut state, tx) = state_with_scan(5);
+        tx.send(ScanMsg::Walked {
+            scan: scan_of(5),
+            manifest: Box::new(Manifest::default()),
+        })
+        .unwrap();
+        tx.send(ScanMsg::Resolved {
+            from: 0,
+            plans: vec![Plan::AlreadyDone, Plan::Copy],
+        })
+        .unwrap();
+
+        state.pump_card_scans();
+
+        let run = &state.ingest_runs[0];
+        assert_eq!(run.scanned_upto, 2, "only the first batch is known");
+        assert_eq!(run.states[0], FileState::Done);
+        assert_eq!(run.states[1], FileState::Pending);
+        assert!(state.ingest_scans.contains_key("sig"));
+
+        tx.send(ScanMsg::Resolved {
+            from: 2,
+            plans: vec![Plan::Copy, Plan::Incomplete, Plan::Copy],
+        })
+        .unwrap();
+        state.pump_card_scans();
+
+        assert_eq!(state.ingest_runs[0].scanned_upto, 5);
+        assert_eq!(state.ingest_runs[0].states[3], FileState::Incomplete);
+        assert!(
+            !state.ingest_scans.contains_key("sig"),
+            "a scan that reached the last file should clear itself"
+        );
+    }
+
+    #[test]
+    fn a_card_with_no_images_finishes_scanning_immediately() {
+        let (mut state, tx) = state_with_scan(0);
+        tx.send(ScanMsg::Walked {
+            scan: scan_of(0),
+            manifest: Box::new(Manifest::default()),
+        })
+        .unwrap();
+
+        state.pump_card_scans();
+
+        // No batches will ever arrive, so nothing may be left waiting on one.
+        assert!(!state.ingest_scans.contains_key("sig"));
+    }
+
+    #[test]
+    fn the_taskbar_counts_scan_progress_once_the_card_has_been_walked() {
+        let (mut state, tx) = state_with_scan(8);
+        tx.send(ScanMsg::Walked {
+            scan: scan_of(8),
+            manifest: Box::new(Manifest::default()),
+        })
+        .unwrap();
+        tx.send(ScanMsg::Resolved {
+            from: 0,
+            plans: vec![Plan::Copy, Plan::Copy],
+        })
+        .unwrap();
+        state.pump_card_scans();
+
+        assert_eq!(
+            ingest_progress(&state.ingest_runs, &state.ingest_scans),
+            taskbar::Progress::Fraction { done: 2, total: 8 }
+        );
+    }
+
+    #[test]
+    fn a_card_being_walked_has_nothing_to_count_yet() {
+        let (state, _tx) = state_with_scan(0);
+        assert_eq!(
+            ingest_progress(&state.ingest_runs, &state.ingest_scans),
+            taskbar::Progress::Indeterminate
+        );
     }
 
     #[test]

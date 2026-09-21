@@ -532,8 +532,12 @@ pub struct CardRun {
     pub card_signature: String,
     pub root: PathBuf,
     pub dest_dir: PathBuf,
-    pub scan: CardScan,
+    /// Shared with the scan thread, which keeps a handle while it works through the files.
+    pub scan: Arc<CardScan>,
     pub states: Vec<FileState>,
+    /// How many files the scan has worked out the state of. Everything at or past this is
+    /// drawn as an outline: the card is known, what to do with the file is not yet.
+    pub scanned_upto: usize,
     /// When each file last entered a busy state, so the grid can give every square its own
     /// pulse phase instead of flashing them all in lockstep.
     pub busy_since: Vec<Option<Instant>>,
@@ -605,32 +609,33 @@ impl CardRun {
 
 /// Work out, without touching the network more than a stat per file, what a card still
 /// needs. Files already ingested and untouched come back as `Done`.
-pub fn prepare(scan: &CardScan, dest_dir: &Path, manifest: &Manifest) -> Vec<Plan> {
-    scan.files
-        .iter()
-        .map(|file| {
-            let dst = dest_dir.join(&file.rel_path);
-            let dst_meta = std::fs::metadata(&dst)
-                .ok()
-                .map(|m| (m.len(), FileTime::from_last_modification_time(&m).unix_seconds()));
-            match manifest.freshness(file, dst_meta) {
-                Freshness::Current => Plan::AlreadyDone,
-                Freshness::Recheck => Plan::Recheck(
-                    manifest
-                        .get(&file.rel_path)
-                        .map(|entry| entry.blake3.clone())
-                        .unwrap_or_default(),
-                ),
-                Freshness::Stale => {
-                    if partial_path(&dst).exists() {
-                        Plan::Incomplete
-                    } else {
-                        Plan::Copy
-                    }
-                }
+/// Work out what one file needs.
+///
+/// One file at a time, rather than a whole card, so the scan can report as it goes: this is
+/// a `stat` of the destination, which over SMB is a network round trip, so a card's worth of
+/// them is the slow part of opening the ingest screen and the user should be able to watch
+/// it happen rather than guess.
+pub fn plan_for(file: &IngestFile, dest_dir: &Path, manifest: &Manifest) -> Plan {
+    let dst = dest_dir.join(&file.rel_path);
+    let dst_meta = std::fs::metadata(&dst)
+        .ok()
+        .map(|m| (m.len(), FileTime::from_last_modification_time(&m).unix_seconds()));
+    match manifest.freshness(file, dst_meta) {
+        Freshness::Current => Plan::AlreadyDone,
+        Freshness::Recheck => Plan::Recheck(
+            manifest
+                .get(&file.rel_path)
+                .map(|entry| entry.blake3.clone())
+                .unwrap_or_default(),
+        ),
+        Freshness::Stale => {
+            if partial_path(&dst).exists() {
+                Plan::Incomplete
+            } else {
+                Plan::Copy
             }
-        })
-        .collect()
+        }
+    }
 }
 
 /// What `prepare` decided for one file.
@@ -1223,22 +1228,15 @@ with {VERIFY_WORKERS} verify workers: {b_throughput:.2} files/s"
             },
         );
 
-        let scan = CardScan {
-            files: vec![file],
-            ..Default::default()
-        };
-        assert_eq!(prepare(&scan, dest, &manifest), vec![Plan::AlreadyDone]);
+        assert_eq!(plan_for(&file, dest, &manifest), Plan::AlreadyDone);
         assert_eq!(Plan::AlreadyDone.initial_state(), FileState::Done);
     }
 
     #[test]
     fn a_file_with_no_destination_is_copied() {
         let temp = tempfile::tempdir().unwrap();
-        let scan = CardScan {
-            files: vec![ingest_file("DCIM/A.NEF", 5, 100)],
-            ..Default::default()
-        };
-        assert_eq!(prepare(&scan, temp.path(), &Manifest::default()), vec![Plan::Copy]);
+        let file = ingest_file("DCIM/A.NEF", 5, 100);
+        assert_eq!(plan_for(&file, temp.path(), &Manifest::default()), Plan::Copy);
         assert_eq!(Plan::Copy.initial_state(), FileState::Pending);
     }
 
@@ -1249,11 +1247,8 @@ with {VERIFY_WORKERS} verify workers: {b_throughput:.2} files/s"
         // What a killed run leaves behind.
         std::fs::write(temp.path().join("DCIM/A.NEF.partial"), b"half").unwrap();
 
-        let scan = CardScan {
-            files: vec![ingest_file("DCIM/A.NEF", 5, 100)],
-            ..Default::default()
-        };
-        assert_eq!(prepare(&scan, temp.path(), &Manifest::default()), vec![Plan::Incomplete]);
+        let file = ingest_file("DCIM/A.NEF", 5, 100);
+        assert_eq!(plan_for(&file, temp.path(), &Manifest::default()), Plan::Incomplete);
         assert_eq!(Plan::Incomplete.initial_state(), FileState::Incomplete);
     }
 
@@ -1271,13 +1266,9 @@ with {VERIFY_WORKERS} verify workers: {b_throughput:.2} files/s"
         let mut manifest = Manifest::default();
         manifest.insert(&file.rel_path, entry(5, dst_mtime));
 
-        let scan = CardScan {
-            files: vec![file],
-            ..Default::default()
-        };
         assert_eq!(
-            prepare(&scan, dest, &manifest),
-            vec![Plan::Recheck("deadbeef".into())]
+            plan_for(&file, dest, &manifest),
+            Plan::Recheck("deadbeef".into())
         );
         assert_eq!(Plan::Recheck(String::new()).initial_state(), FileState::Pending);
     }
@@ -1293,11 +1284,12 @@ with {VERIFY_WORKERS} verify workers: {b_throughput:.2} files/s"
             card_signature: "sig".into(),
             root: PathBuf::from("I:\\"),
             dest_dir: PathBuf::from(r"P:\_INGEST\120GB_671658"),
-            scan: CardScan {
+            scan: Arc::new(CardScan {
                 files,
                 ..Default::default()
-            },
+            }),
             busy_since: vec![None; states.len()],
+            scanned_upto: states.len(),
             states,
             errors: HashMap::new(),
             manifest: Manifest::default(),

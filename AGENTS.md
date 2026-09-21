@@ -80,6 +80,14 @@ trusts, one bad file never aborts a run, nothing is dropped without being counte
   RAW of the same stem sits in the same directory** — per-directory on purpose, since two image
   folders may hold different shots under the same name. Camera names come from *sampled* files: one
   per (directory, name prefix, extension, run of consecutive numbers), not one per file.
+  - **Reported in two stages** (`ScanMsg`), because they cost very different amounts. Walking the
+    card is quick; working out what each file needs is a `stat` per file against the destination,
+    which over SMB is thousands of round trips and the slow part of opening the screen. `Walked`
+    hands over the file list as soon as the walk is done, so the header fills in and the grid is
+    drawn at full size with one **outline** per file; `Resolved` batches of `SCAN_BATCH` then fill
+    those outlines in as the checks land, against a `scanned_upto` watermark. A blank screen saying
+    "scanning" told the user nothing about how long they were waiting. Note the scan starts at card
+    *detection*, not when the ingest screen is opened, so it is often finished before anyone looks.
 - **Two stages, shared pools** (`job.rs`) — stage A copies and hashes the source
   (`copy::engine::copy_one_file_hashed`); stage B reads the destination back **once**, checks the
   hash, and decodes the image from the same buffer. Pools are shared across cards so two cards take
