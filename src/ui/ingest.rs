@@ -112,10 +112,29 @@ impl AppState {
 
     /// Match `ingest_runs` to the cards actually plugged in.
     fn reconcile_ingest_runs(&mut self) {
-        // A card that is pulled mid-run keeps its region rather than vanishing under the
-        // user; its remaining files will fail with a readable error.
-        self.ingest_runs
-            .retain(|run| run.started || self.removable_cards.iter().any(|card| card.signature == run.card_signature));
+        // The screen shows what is plugged in now. Keeping finished cards around meant the
+        // list only ever grew: ingest three cards one after another and all three regions
+        // were still there with one card in the reader.
+        //
+        // Two things outlive the card itself. A run still copying keeps its region rather
+        // than vanishing under the user — its workers are mid-file and its remaining files
+        // need somewhere to report failing. And a run that still owes the manifest a write
+        // stays until that write lands, because that record is the only thing stopping the
+        // next run copying files already verified on the NAS. Both clear themselves within
+        // a couple of seconds; a manifest write that never lands is worth leaving on screen.
+        self.ingest_runs.retain(|run| {
+            self.removable_cards
+                .iter()
+                .any(|card| card.signature == run.card_signature)
+                || run.is_running()
+                || run.unflushed > 0
+        });
+        // A scan whose card went away has nothing left to fill in.
+        self.ingest_scans.retain(|signature, _| {
+            self.ingest_runs
+                .iter()
+                .any(|run| &run.card_signature == signature)
+        });
 
         for card in self.removable_cards.clone() {
             if self.ingest_runs.iter().any(|run| run.card_signature == card.signature) {
@@ -1845,6 +1864,111 @@ mod tests {
         assert_eq!(
             ingest_progress(&state.ingest_runs, &state.ingest_scans),
             taskbar::Progress::Indeterminate
+        );
+    }
+
+    fn plugged_in(signature: &str) -> CardFingerprint {
+        CardFingerprint {
+            drive_letter: 'F',
+            label: "NIKON Z 7".into(),
+            volume_serial: 1_562_532_522,
+            fs_type: "exFAT".into(),
+            total_bytes: 512_042_991_616,
+            signature: signature.to_string(),
+            friendly_name: "512GB_53852d".into(),
+        }
+    }
+
+    /// A card that has finished ingesting and owes nothing.
+    fn finished_run() -> CardRun {
+        let mut run = run_with_one_entry(std::path::Path::new("dest"));
+        run.card_signature = "sig".into();
+        run.states = vec![FileState::Done];
+        run.scanned_upto = 1;
+        run.unflushed = 0;
+        run
+    }
+
+    #[test]
+    fn a_card_that_is_no_longer_plugged_in_stops_being_listed() {
+        // The bug: `started` is sticky, so every card ever ingested stayed on screen and
+        // the list only grew as cards were done one after another.
+        let mut state = crate::ui::tests::test_state();
+        state.ingest_runs.push(finished_run());
+        state.removable_cards.clear();
+
+        state.reconcile_ingest_runs();
+
+        assert!(state.ingest_runs.is_empty());
+    }
+
+    #[test]
+    fn a_card_still_in_the_reader_keeps_its_region() {
+        let mut state = crate::ui::tests::test_state();
+        state.ingest_runs.push(finished_run());
+        state.removable_cards = vec![plugged_in("sig")];
+
+        state.reconcile_ingest_runs();
+
+        assert_eq!(state.ingest_runs.len(), 1, "it is still plugged in");
+    }
+
+    #[test]
+    fn a_card_pulled_mid_ingest_keeps_its_region_until_it_settles() {
+        let mut state = crate::ui::tests::test_state();
+        let mut run = finished_run();
+        run.states = vec![FileState::Copying];
+        state.ingest_runs.push(run);
+        state.removable_cards.clear();
+
+        // Workers are still mid-file; the region must not vanish under the user, and the
+        // files still to fail need somewhere to report it.
+        state.reconcile_ingest_runs();
+        assert_eq!(state.ingest_runs.len(), 1);
+
+        state.ingest_runs[0].states = vec![FileState::Failed];
+        state.reconcile_ingest_runs();
+        assert!(state.ingest_runs.is_empty(), "settled and gone, so drop it");
+    }
+
+    #[test]
+    fn a_removed_card_is_kept_until_its_manifest_has_been_written() {
+        let mut state = crate::ui::tests::test_state();
+        let mut run = finished_run();
+        // Dropping this run would lose the record that these files are already on the NAS,
+        // and the next ingest of the card would copy them all over again.
+        run.unflushed = 3;
+        state.ingest_runs.push(run);
+        state.removable_cards.clear();
+
+        state.reconcile_ingest_runs();
+        assert_eq!(state.ingest_runs.len(), 1);
+
+        state.ingest_runs[0].unflushed = 0;
+        state.reconcile_ingest_runs();
+        assert!(state.ingest_runs.is_empty());
+    }
+
+    #[test]
+    fn a_scan_for_a_card_that_went_away_is_dropped_with_it() {
+        let mut state = crate::ui::tests::test_state();
+        state.ingest_runs.push(finished_run());
+        let (_tx, rx) = channel();
+        state.ingest_scans.insert(
+            "sig".to_string(),
+            ScanJob {
+                rx,
+                scanned: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+        state.removable_cards.clear();
+
+        state.reconcile_ingest_runs();
+
+        assert!(state.ingest_runs.is_empty());
+        assert!(
+            state.ingest_scans.is_empty(),
+            "a scan with no card left to scan should not linger"
         );
     }
 

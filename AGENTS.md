@@ -66,6 +66,14 @@ trusts, one bad file never aborts a run, nothing is dropped without being counte
   `suppress_no_media_dialogs()`: an empty reader slot still reports `DRIVE_REMOVABLE`, and querying
   it otherwise raises the shell's "please insert a disk" modal. Identity is `signature`; the folder
   name is `friendly_name` (`120GB_671658`). Reformatting a card changes its identity by design.
+  - **The screen shows what is plugged in now.** `reconcile_ingest_runs` drops a run whose card
+    the last poll did not see, however far through it got — gating on `started` instead meant every
+    card ever ingested stayed on screen, so doing three in a row left three regions with one card
+    in the reader. Two things outlive the card: a run still copying (its workers are mid-file and
+    its remaining files need somewhere to report failing) and one that still owes the manifest a
+    write (that record is what stops the next ingest re-copying verified files). Both clear within
+    seconds. Removal is noticed the same way for our own eject, Windows' "Safely Remove", and
+    yanking the reader — the poll simply stops seeing the drive.
   - **`DRIVE_REMOVABLE` is not enough.** CFexpress readers are USB-to-NVMe bridges and hand the
     card over as an ordinary **fixed** disk — the Transcend TS-RDE2 reports `DRIVE_FIXED`, so the
     original filter missed a 512 GB card of NEFs entirely and silently. A fixed disk therefore also
