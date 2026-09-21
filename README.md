@@ -21,7 +21,7 @@ PHASE is designed to make common asset-handling tasks faster and safer for the t
 Insert a camera memory card and PHASE offers to ingest it. Every still image is copied to
 `P:\_INGEST\{card}\`, mirroring the card's own folder layout. Each file is checked twice: its
 BLAKE3 hash is compared against what actually landed on the NAS, and its RAW data is decoded to
-prove the photo itself survived — the 64px thumbnail that comes out of that decode is what the
+prove the photo itself survived. The 64px thumbnail that comes out of that decode is what the
 sort step will use later.
 
 Where a camera wrote both a RAW and a JPEG of the same shot, only the RAW is taken. Re-running an

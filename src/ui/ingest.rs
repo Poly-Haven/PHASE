@@ -327,7 +327,7 @@ impl AppState {
             Err(err) => {
                 log::warn!("Eject failed for {name} ({letter}:): {err}");
                 self.error_banner = Some(format!(
-                    "Windows would not release {name} ({letter}:) — {err}.                      The ingest is complete and verified, so the card is safe to remove.",
+                    "Windows would not release {name} ({letter}:). {err}.                      The ingest is complete and verified, so the card is safe to remove.",
                 ));
             }
         }

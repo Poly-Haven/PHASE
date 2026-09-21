@@ -53,7 +53,7 @@ pub fn append_to_card(card_root: &Path, block: &str) {
 /// Render one run's block. `now` is passed in so this is testable.
 pub fn render(summary: &Summary, version: &str, now: &str) -> String {
     let mut out = String::new();
-    out.push_str(&format!("PHASE ingest — {now} — v{version}\n"));
+    out.push_str(&format!("PHASE ingest · {now} · v{version}\n"));
     out.push_str(&format!(
         "Card:        {}  (signature {})\n",
         summary.card_name, summary.card_signature
@@ -65,7 +65,7 @@ pub fn render(summary: &Summary, version: &str, now: &str) -> String {
     out.push('\n');
 
     out.push_str(&format!(
-        "Ingested:    {} — {} — verified by BLAKE3 and by decoding every image\n",
+        "Ingested:    {} · {} · verified by BLAKE3 and by decoding every image\n",
         plural(summary.ingested, "file"),
         fmt_bytes(summary.bytes),
     ));
@@ -76,18 +76,18 @@ pub fn render(summary: &Summary, version: &str, now: &str) -> String {
     }
     out.push_str(&format!("Failed:      {}\n", summary.failures.len()));
     for (path, reason) in &summary.failures {
-        out.push_str(&format!("               {path} — {reason}\n"));
+        out.push_str(&format!("               {path}: {reason}\n"));
     }
     out.push('\n');
 
     let verdict = if summary.safe_to_format() {
         "SAFE TO FORMAT: YES"
     } else if summary.cancelled {
-        "SAFE TO FORMAT: NO — this run was cancelled before it finished"
+        "SAFE TO FORMAT: NO (this run was cancelled before it finished)"
     } else if !summary.failures.is_empty() {
-        "SAFE TO FORMAT: NO — the files listed above did not copy successfully"
+        "SAFE TO FORMAT: NO (the files listed above did not copy successfully)"
     } else {
-        "SAFE TO FORMAT: NO — nothing was ingested"
+        "SAFE TO FORMAT: NO (nothing was ingested)"
     };
     out.push_str(verdict);
     out.push_str("\n\n");
@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn a_clean_run_says_the_card_is_safe_to_format() {
         let text = render(&summary(), "1.8.0", "2026-09-16 14:32:11");
-        assert!(text.contains("PHASE ingest — 2026-09-16 14:32:11 — v1.8.0"));
+        assert!(text.contains("PHASE ingest · 2026-09-16 14:32:11 · v1.8.0"));
         assert!(text.contains("120GB_671658  (signature 671658a1b2c3d4e5)"));
         assert!(text.contains("Cameras:     Nikon Z 7"));
         assert!(text.contains("Ingested:    2120 files"));
@@ -174,9 +174,9 @@ mod tests {
         ];
         let text = render(&summary, "1.8.0", "now");
         assert!(text.contains("Failed:      2"));
-        assert!(text.contains("DCIM/100/IMG_1.NEF — hash mismatch"));
-        assert!(text.contains("DCIM/100/IMG_2.NEF — RAW decode failed"));
-        assert!(text.contains("SAFE TO FORMAT: NO — the files listed above"));
+        assert!(text.contains("DCIM/100/IMG_1.NEF: hash mismatch"));
+        assert!(text.contains("DCIM/100/IMG_2.NEF: RAW decode failed"));
+        assert!(text.contains("SAFE TO FORMAT: NO (the files listed above"));
         assert!(!summary.safe_to_format());
     }
 
@@ -184,7 +184,7 @@ mod tests {
     fn a_cancelled_run_is_never_safe_to_format() {
         let mut summary = summary();
         summary.cancelled = true;
-        assert!(render(&summary, "1.8.0", "now").contains("SAFE TO FORMAT: NO — this run was cancelled"));
+        assert!(render(&summary, "1.8.0", "now").contains("SAFE TO FORMAT: NO (this run was cancelled"));
         assert!(!summary.safe_to_format());
     }
 
@@ -192,7 +192,7 @@ mod tests {
     fn an_empty_run_is_never_safe_to_format() {
         let mut summary = summary();
         summary.ingested = 0;
-        assert!(render(&summary, "1.8.0", "now").contains("SAFE TO FORMAT: NO — nothing was ingested"));
+        assert!(render(&summary, "1.8.0", "now").contains("SAFE TO FORMAT: NO (nothing was ingested)"));
         assert!(!summary.safe_to_format());
     }
 
@@ -200,7 +200,7 @@ mod tests {
     fn one_file_is_not_pluralised() {
         let mut summary = summary();
         summary.ingested = 1;
-        assert!(render(&summary, "1.8.0", "now").contains("Ingested:    1 file —"));
+        assert!(render(&summary, "1.8.0", "now").contains("Ingested:    1 file ·"));
     }
 
     #[test]

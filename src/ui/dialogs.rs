@@ -23,7 +23,7 @@ pub fn draw(state: &mut AppState, ctx: &egui::Context) {
 
         let mut choice: Option<ConflictChoice> = None;
 
-        egui::Window::new(format!("Conflicts — {slug}"))
+        egui::Window::new(format!("Conflicts · {slug}"))
             .collapsible(false)
             .resizable(true)
             .default_width(layout::CONFLICT_DIALOG_WIDTH)
@@ -257,7 +257,7 @@ pub fn transfer_file_list(state: &mut AppState, ctx: &egui::Context) {
     let direction = dialog.direction;
     let key_slug = dialog.key.slug.clone();
 
-    egui::Window::new(format!("File list — {key_slug}"))
+    egui::Window::new(format!("File list · {key_slug}"))
         .collapsible(false)
         .resizable(true)
         .default_width(layout::TRANSFER_FILE_LIST_DIALOG_WIDTH)

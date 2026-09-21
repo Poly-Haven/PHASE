@@ -415,7 +415,7 @@ mod tests {
                     .unwrap();
                     rendered += 1;
                 }
-                Err(err) => println!("{name}: FAILED — {err}"),
+                Err(err) => println!("{name}: FAILED ({err})"),
             }
         }
         assert!(rendered > 0, "no fixtures rendered from {fixtures}");

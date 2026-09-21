@@ -586,7 +586,7 @@ fn draw_dialog_contents(
     let mut close = false;
     let mut text = output;
     egui::Window::new(format!(
-        "{} output — {}",
+        "{} output · {}",
         dialog_state.kind().label(),
         script_key.row.slug
     ))

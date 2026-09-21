@@ -221,7 +221,7 @@ mod tests {
             release("1.5.0", Some("Five")),
             release("1.6.0", Some("Six")),
             release("1.7.0", Some("Seven")),
-            release("1.8.0", Some("Eight — not installed yet")),
+            release("1.8.0", Some("Eight, not installed yet")),
         ];
 
         let entries = changelog_range(&version("1.7.0"), Some(&version("1.5.0")), releases);

@@ -368,7 +368,7 @@ fn verify_and_thumbnail(task: &VerifyTask, dirs: &DirCache) -> Result<Entry, Str
 
     let dst_hash = blake3::hash(&bytes).to_hex().to_string();
     if dst_hash != task.src_hash {
-        return Err("hash mismatch — what landed is not what was read".into());
+        return Err("hash mismatch: what landed is not what was read".into());
     }
 
     let metadata = std::fs::metadata(&task.dst).map_err(|err| format!("stat failed: {err}"))?;

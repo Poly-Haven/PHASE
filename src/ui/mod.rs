@@ -2413,7 +2413,7 @@ impl AppState {
                     match msg {
                         JobMsg::FileDone { .. } => {}
                         JobMsg::FileFailed { rel_path, error } => {
-                            err_msg = Some(format!("{}: {rel_path} — {error}", k.slug));
+                            err_msg = Some(format!("{}: {rel_path} ({error})", k.slug));
                             done = true;
                         }
                         JobMsg::Finished => {
@@ -3166,7 +3166,7 @@ fn draw_verification_failure_prompt(state: &mut AppState, ctx: &egui::Context) {
     let mut retry = false;
     let mut ignore = false;
 
-    egui::Window::new(format!("Copy verification failed — {slug}"))
+    egui::Window::new(format!("Copy verification failed · {slug}"))
         .collapsible(false)
         .resizable(false)
         .default_width(layout::VERIFICATION_DIALOG_WIDTH)
