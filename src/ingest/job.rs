@@ -544,6 +544,9 @@ pub struct CardRun {
     pub cancel: Arc<AtomicBool>,
     /// Entries written since the manifest was last flushed.
     pub unflushed: usize,
+    /// When the manifest was last written, so a slow card still checkpoints on the clock
+    /// rather than only once enough files have piled up.
+    pub last_flush: Instant,
     pub started: bool,
     pub logged: bool,
 }
@@ -1302,6 +1305,7 @@ with {VERIFY_WORKERS} verify workers: {b_throughput:.2} files/s"
             throughput: Throughput::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             unflushed: 0,
+            last_flush: Instant::now(),
             started: true,
             logged: false,
         }

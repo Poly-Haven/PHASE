@@ -95,6 +95,14 @@ trusts, one bad file never aborts a run, nothing is dropped without being counte
 - **Idempotency** — `.phase-ingest.json` in the card's ingest folder records the verified BLAKE3 per
   file. A re-run skips instantly when source *and* destination still match their recorded
   `(size, mtime)` within ±2s; a whole-hour shift (FAT/DST) re-hashes the source instead of re-copying.
+  - **The manifest is the only record that a file is done**, so anything it has not recorded is
+    copied off the card again — a complete, verified file already on the NAS counts for nothing.
+    That makes write *frequency* a correctness-adjacent concern, not a tuning detail: it is flushed
+    every `MANIFEST_FLUSH_INTERVAL` (2s) as well as every `MANIFEST_FLUSH_EVERY` entries, and
+    `on_exit` writes it synchronously. Flushing on count alone once meant a run killed inside the
+    first 50 files left the NAS holding verified files nothing knew about. `flush_manifest` skips a
+    card with a write already in flight, so a slow destination coalesces flushes rather than
+    queueing them.
 - **Where the time goes** — measured, not assumed, and the answer is the hardware. Per
   48.7 MB Nikon NEF in a release build: copy card→NAS 690 ms, read back 536 ms, BLAKE3
   11 ms, RAW decode 382 ms. None of those is the limit. The pipeline is bound by the

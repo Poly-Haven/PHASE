@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{colors, layout, table::fmt_bytes, AppState, Screen};
 use crate::ingest::job::{CardProgress, CardRun, FileState, IngestMsg, Plan, Pools, Throughput};
@@ -116,6 +116,7 @@ impl AppState {
             throughput: Throughput::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             unflushed: 0,
+            last_flush: Instant::now(),
             started: false,
             logged: false,
         });
@@ -363,13 +364,26 @@ impl AppState {
         self.finish_settled_cards();
     }
 
+    /// Whether a card's manifest is due a write.
+    ///
+    /// Time matters more than count here. A verified file that is not in the manifest is
+    /// copied off the card again on the next run, so the question is not "have enough
+    /// entries piled up to be worth a write" but "how much work are we willing to lose if
+    /// the power goes out right now".
+    fn should_flush(unflushed: usize, since_last_flush: Duration, settled: bool) -> bool {
+        unflushed > 0
+            && (settled
+                || unflushed >= MANIFEST_FLUSH_EVERY
+                || since_last_flush >= MANIFEST_FLUSH_INTERVAL)
+    }
+
     /// Flush manifests periodically, and write the card log once a run settles.
     fn finish_settled_cards(&mut self) {
         let mut to_flush: Vec<usize> = Vec::new();
         let mut to_log: Vec<usize> = Vec::new();
         for (index, run) in self.ingest_runs.iter().enumerate() {
             let settled = run.started && run.is_settled();
-            if run.unflushed >= MANIFEST_FLUSH_EVERY || (settled && run.unflushed > 0) {
+            if Self::should_flush(run.unflushed, run.last_flush.elapsed(), settled) {
                 to_flush.push(index);
             }
             if settled && !run.logged {
@@ -394,6 +408,7 @@ impl AppState {
         }
         let (id, manifest, dest_dir) = (run.id, run.manifest.clone(), run.dest_dir.clone());
         run.unflushed = 0;
+        run.last_flush = Instant::now();
         let (tx, rx) = channel();
         thread::spawn(move || {
             if let Err(err) = manifest.save(&dest_dir) {
@@ -407,6 +422,32 @@ impl AppState {
     fn pump_manifest_writes(&mut self) {
         self.manifest_writes
             .retain(|_, rx| rx.try_recv().is_err());
+    }
+
+    /// Write every outstanding manifest before the process goes away.
+    ///
+    /// Closing PHASE mid-ingest used to throw away every entry since the last flush, and
+    /// an entry that is not on disk means the file is copied again from the card next run
+    /// even though a verified copy is already sitting on the NAS. Synchronous on purpose:
+    /// a thread spawned here would be killed with the process.
+    pub fn flush_manifests_on_exit(&mut self) {
+        for run in &mut self.ingest_runs {
+            if run.unflushed == 0 {
+                continue;
+            }
+            match run.manifest.save(&run.dest_dir) {
+                Ok(()) => log::info!(
+                    "Wrote {} ingest manifest entries for {} on exit",
+                    run.manifest.entries.len(),
+                    run.card_name
+                ),
+                Err(err) => log::warn!(
+                    "Could not write ingest manifest in {} on exit: {err}",
+                    run.dest_dir.display()
+                ),
+            }
+            run.unflushed = 0;
+        }
     }
 
     fn write_card_log(&mut self, index: usize) {
@@ -462,7 +503,7 @@ impl AppState {
     }
 }
 
-use super::MANIFEST_FLUSH_EVERY;
+use super::{MANIFEST_FLUSH_EVERY, MANIFEST_FLUSH_INTERVAL};
 
 /// Free space on the volume holding `path`, if it can be determined.
 fn free_space(path: &std::path::Path) -> Option<u64> {
@@ -1127,6 +1168,30 @@ mod tests {
             fmt_eta(Duration::from_secs_f64(30.1)),
             fmt_eta(Duration::from_secs_f64(30.9))
         );
+    }
+
+    #[test]
+    fn a_verified_file_is_recorded_within_the_flush_interval() {
+        use super::AppState;
+        // The regression: with only a count trigger, a run killed before the threshold
+        // left every verified file unrecorded, and all of them were copied again.
+        assert!(!AppState::should_flush(13, Duration::ZERO, false));
+        assert!(AppState::should_flush(13, MANIFEST_FLUSH_INTERVAL, false));
+    }
+
+    #[test]
+    fn nothing_is_written_when_there_is_nothing_to_write() {
+        use super::AppState;
+        assert!(!AppState::should_flush(0, Duration::from_secs(600), false));
+        assert!(!AppState::should_flush(0, Duration::ZERO, true));
+    }
+
+    #[test]
+    fn a_burst_of_entries_flushes_on_count_and_a_finished_card_flushes_at_once() {
+        use super::AppState;
+        // A fast destination can outrun the clock, so the count is still a backstop.
+        assert!(AppState::should_flush(MANIFEST_FLUSH_EVERY, Duration::ZERO, false));
+        assert!(AppState::should_flush(1, Duration::ZERO, true));
     }
 
     #[test]

@@ -67,9 +67,22 @@ const CARD_SCAN_INTERVAL_ACTIVE: Duration = Duration::from_secs(2);
 /// still noticed, just not instantly.
 const CARD_SCAN_INTERVAL_IDLE: Duration = Duration::from_secs(15);
 
-/// Manifest entries buffered before flushing to the NAS. Small enough that a crash costs
-/// only a few files a re-verify, large enough not to rewrite the file constantly.
-const MANIFEST_FLUSH_EVERY: usize = 50;
+/// Manifest entries buffered before flushing to the NAS — a backstop for a destination
+/// fast enough to finish twenty-five files inside [`MANIFEST_FLUSH_INTERVAL`].
+const MANIFEST_FLUSH_EVERY: usize = 25;
+
+/// How long a verified file may go unrecorded, whatever the count.
+///
+/// This, not the count, is what actually bounds the damage from a crash: anything the
+/// manifest has not recorded is copied off the card again next run, however complete and
+/// correct the copy sitting on the NAS is. At a realistic file a second, two seconds costs
+/// a couple of files on an unclean exit.
+///
+/// The write is a whole-manifest rewrite, so it is not free — but at a few hundred KB
+/// against a link moving 120 MB/s it rounds to nothing, and `flush_manifest` skips a card
+/// that still has a write in flight, so a slow destination coalesces these by itself
+/// instead of queueing them up.
+const MANIFEST_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Which screen the window is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

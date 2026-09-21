@@ -122,6 +122,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Before anything else: a verified file whose manifest entry never reached the NAS
+        // is copied off the card all over again next run.
+        self.state.flush_manifests_on_exit();
+
         let mut cfg = self.state.config.clone();
         if let Some(size) = self.last_window_size {
             cfg.window_size = Some([size.x, size.y]);
