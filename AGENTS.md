@@ -26,8 +26,9 @@ Licensed **GPL-3.0-or-later** (see `LICENSE`); `NOTICE` records the LGPL-2.1 `ra
 - `src/ingest/` — memory-card ingest: `scan` (walk + classify + pair), `exif` (Make/Model/orientation),
   `thumb` (RAW decode → 64px JPEG), `job` (two-stage worker pools), `manifest`, `log` (card summary).
   UI lives in `src/ui/ingest.rs`.
-- `src/{auth,notion,polyhaven,config,cache,slug,updater,removable_media}.rs` — Auth0 login, admin API,
-  public-API published-slug cache, config, JSON cache, slug parse/validate, self-update, card detection.
+- `src/{auth,notion,polyhaven,config,cache,slug,updater,removable_media,taskbar}.rs` — Auth0 login, admin API,
+  public-API published-slug cache, config, JSON cache, slug parse/validate, self-update, card detection,
+  Windows taskbar progress.
 
 ### Concurrency model (important)
 All slow work runs on **background threads** and reports back via **`mpsc` channels stored in `AppState`**.
@@ -123,6 +124,16 @@ trusts, one bad file never aborts a run, nothing is dropped without being counte
   - The one lever that would actually move the number is halving the traffic by dropping
     the read-back verification, which trades away the guarantee that what landed on the NAS
     is what was read off the card. That is a deliberate product decision, not a tuning knob.
+- **Taskbar** — an ingest runs for most of an hour, so it reports to the shell as well as to the
+  window. The button shows an indeterminate bar while a card is being scanned and a filled one while
+  it copies (`taskbar.rs`, hand-rolled `ITaskbarList3` COM — nothing in egui/winit wraps it), and
+  flashes when the last card settles via `ViewportCommand::RequestUserAttention`, which is winit's
+  `FlashWindowEx`. Two things that look like details and are not: the bar counts **both** pipeline
+  stages against twice the byte total, because `bytes_verified` only moves when a whole 50 MB file
+  lands and a bar fed on it alone sits at zero for the first half-minute; and it is reported in
+  thousandths, because one percent of a 36-minute card is 20 seconds of apparently nothing. The
+  flash keys off a card *settling*, not off "nothing is running" — cancelling also stops a card, and
+  whoever just clicked cancel is already looking at the screen.
 - **Eject** — offered only when every file is green. Many multi-slot readers do not implement media
   eject and Windows' own "Safely Remove" fails on them too; that is reported as a note, not a fault,
   because the data is already verified.

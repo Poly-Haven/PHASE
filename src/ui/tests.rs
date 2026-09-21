@@ -111,6 +111,9 @@ pub(super) fn test_state() -> super::AppState {
         ingest_scans: HashMap::new(),
         ingest_pools: None,
         manifest_writes: HashMap::new(),
+        taskbar: None,
+        taskbar_tried: false,
+        ingest_finished: false,
         next_card_id: 1,
     }
 }

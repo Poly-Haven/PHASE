@@ -9,6 +9,7 @@ mod notion;
 mod polyhaven;
 mod removable_media;
 mod slug;
+mod taskbar;
 mod ui;
 mod updater;
 mod validation;
@@ -90,7 +91,8 @@ mod tests {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.state.ensure_taskbar(frame);
         ctx.input(|i| {
             let vp = i.viewport();
             self.last_window_pos = vp.outer_rect.map(|r| r.min);

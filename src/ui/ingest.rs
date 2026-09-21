@@ -20,6 +20,8 @@ use crate::ingest::manifest::Manifest;
 use crate::ingest::scan::CardScan;
 use crate::ingest::{job, log as card_log, scan};
 use crate::removable_media::{self, CardFingerprint};
+use crate::taskbar;
+use raw_window_handle::HasWindowHandle;
 
 /// A card scan running in the background: walk the card, read the manifest, and work out
 /// what is left to do.
@@ -271,10 +273,42 @@ impl AppState {
     }
 
     /// Drain finished scans and worker messages.
-    pub(super) fn pump_ingest(&mut self) {
+    /// Hook the shell's taskbar button up, once, on the first frame.
+    ///
+    /// Needs the `Frame` for the window handle, which `pump` does not get. Failure is not
+    /// retried: if the shell would not hand over the interface at startup it will not later.
+    pub(crate) fn ensure_taskbar(&mut self, frame: &eframe::Frame) {
+        if self.taskbar_tried {
+            return;
+        }
+        self.taskbar_tried = true;
+        let hwnd = match frame.window_handle().map(|handle| handle.as_raw()) {
+            Ok(raw_window_handle::RawWindowHandle::Win32(win32)) => win32.hwnd.get(),
+            _ => return,
+        };
+        self.taskbar = taskbar::Taskbar::new(hwnd);
+    }
+
+    /// Mirror ingest onto the taskbar button: how far along while cards are copying, and a
+    /// flash when the last one finishes.
+    fn pump_taskbar(&mut self, ctx: &egui::Context) {
+        if let Some(bar) = &mut self.taskbar {
+            bar.show(ingest_progress(&self.ingest_runs, &self.ingest_scans));
+        }
+        // Flashing stops by itself the moment the window is brought forward, so there is
+        // nothing to say to someone who is already watching it happen.
+        if std::mem::take(&mut self.ingest_finished) && !ctx.input(|i| i.focused) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Critical,
+            ));
+        }
+    }
+
+    pub(super) fn pump_ingest(&mut self, ctx: &egui::Context) {
         self.pump_card_scans();
         self.pump_ingest_messages();
         self.pump_manifest_writes();
+        self.pump_taskbar(ctx);
         self.sample_ingest_throughput();
     }
 
@@ -406,8 +440,17 @@ impl AppState {
         for index in to_flush {
             self.flush_manifest(index);
         }
+        let any_settled = !to_log.is_empty();
         for index in to_log {
             self.write_card_log(index);
+        }
+
+        // A card reaching its terminal state with nothing else still going means the whole
+        // ingest is over. Keyed off settling rather than off "no card is running" because
+        // cancelling also stops a card, and someone who just clicked cancel does not need
+        // their taskbar flashed at them.
+        if any_settled && !self.ingest_runs.iter().any(|run| run.is_running()) {
+            self.ingest_finished = true;
         }
     }
 
@@ -567,6 +610,38 @@ impl AppState {
 }
 
 use super::{MANIFEST_FLUSH_EVERY, MANIFEST_FLUSH_INTERVAL};
+
+/// The single bar that stands for every ingest currently under way.
+///
+/// Summed over bytes rather than files because files vary from a 6 MB JPEG to a 50 MB raw,
+/// and a bar that stalls on the big ones and races through the small ones reads as broken.
+/// Only running cards count: a card sitting scanned-but-not-started is not work in
+/// progress, and one that has finished should not hold the bar at 100%.
+///
+/// Both stages count, against a total of twice the bytes, because every file really is
+/// written once and then read back once. Copying alone would fill the bar while a queue of
+/// files was still waiting to be verified; verifying alone leaves it at a flat zero for the
+/// first half-minute, since `bytes_verified` only moves when a whole 50 MB file lands,
+/// whereas `bytes_done` climbs with every chunk.
+fn ingest_progress(runs: &[CardRun], scans: &HashMap<String, ScanJob>) -> taskbar::Progress {
+    let active = runs.iter().filter(|run| run.is_running());
+    let (mut done, mut total) = (0u64, 0u64);
+    for run in active {
+        done += run.progress.bytes_done.load(Ordering::Relaxed);
+        done += run.progress.bytes_verified.load(Ordering::Relaxed);
+        total += 2 * run.progress.bytes_total.load(Ordering::Relaxed);
+    }
+    if total > 0 {
+        return taskbar::Progress::Fraction { done, total };
+    }
+    // Walking a card and stat-ing thousands of destinations over SMB takes long enough to
+    // be worth showing, and at that point there is no total to show it against.
+    if scans.is_empty() {
+        taskbar::Progress::None
+    } else {
+        taskbar::Progress::Indeterminate
+    }
+}
 
 /// Free space on the volume holding `path`, if it can be determined.
 fn free_space(path: &std::path::Path) -> Option<u64> {
@@ -1418,6 +1493,124 @@ mod tests {
         // And the exit write, holding the newer entry, is the one left standing.
         assert_eq!(Manifest::load(temp.path()).entries.len(), 1);
         assert!(state.manifest_writes.is_empty());
+    }
+
+    /// A card mid-copy, with the byte counters the taskbar bar reads.
+    fn running_run(id: CardId, copied: u64, verified: u64, total: u64) -> CardRun {
+        let mut run = run_with_one_entry(std::path::Path::new("dest"));
+        run.id = id;
+        run.states = vec![FileState::Copying];
+        run.progress.bytes_done.store(copied, Ordering::Relaxed);
+        run.progress.bytes_verified.store(verified, Ordering::Relaxed);
+        run.progress.bytes_total.store(total, Ordering::Relaxed);
+        run
+    }
+
+    fn one_scan_in_progress() -> HashMap<String, ScanJob> {
+        let (_tx, rx) = channel();
+        let mut scans = HashMap::new();
+        scans.insert(
+            "sig".to_string(),
+            ScanJob {
+                rx,
+                scanned: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+        scans
+    }
+
+    #[test]
+    fn the_taskbar_bar_sums_every_card_still_going() {
+        let runs = vec![running_run(1, 40, 25, 100), running_run(2, 90, 75, 300)];
+        assert_eq!(
+            ingest_progress(&runs, &HashMap::new()),
+            taskbar::Progress::Fraction {
+                // 40 + 25 + 90 + 75 copied-and-verified bytes, of twice 100 + 300.
+                done: 230,
+                total: 800
+            }
+        );
+    }
+
+    #[test]
+    fn copying_moves_the_bar_before_anything_has_been_verified() {
+        // The regression: counting only verified bytes left the bar at a flat zero for the
+        // first half-minute of a card, because nothing is verified until a whole file is.
+        let run = running_run(1, 30, 0, 100);
+        let taskbar::Progress::Fraction { done, .. } = ingest_progress(&[run], &HashMap::new())
+        else {
+            panic!("a running card should report a fraction");
+        };
+        assert!(done > 0);
+    }
+
+    #[test]
+    fn the_bar_only_fills_once_the_last_file_is_verified_not_merely_copied() {
+        let all_copied = running_run(1, 100, 0, 100);
+        assert_eq!(
+            ingest_progress(&[all_copied], &HashMap::new()),
+            taskbar::Progress::Fraction {
+                done: 100,
+                total: 200
+            }
+        );
+    }
+
+    #[test]
+    fn a_card_that_is_finished_or_not_started_does_not_hold_the_bar() {
+        let mut finished = running_run(1, 100, 100, 100);
+        finished.states = vec![FileState::Done];
+        assert_eq!(
+            ingest_progress(&[finished], &HashMap::new()),
+            taskbar::Progress::None
+        );
+
+        let mut waiting = running_run(2, 0, 0, 0);
+        waiting.started = false;
+        assert_eq!(
+            ingest_progress(&[waiting], &HashMap::new()),
+            taskbar::Progress::None
+        );
+    }
+
+    #[test]
+    fn a_card_still_being_scanned_shows_work_of_unknown_size() {
+        assert_eq!(
+            ingest_progress(&[], &one_scan_in_progress()),
+            taskbar::Progress::Indeterminate
+        );
+    }
+
+    #[test]
+    fn the_last_card_to_settle_asks_for_attention() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = crate::ui::tests::test_state();
+        let mut run = run_with_one_entry(temp.path());
+        // The card log is written to the card root, which in a test must not be a real one.
+        run.root = temp.path().to_path_buf();
+        run.states = vec![FileState::Done];
+        state.ingest_runs.push(run);
+
+        state.finish_settled_cards();
+
+        assert!(state.ingest_finished);
+    }
+
+    #[test]
+    fn cancelling_a_card_does_not_ask_for_attention() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = crate::ui::tests::test_state();
+        let mut run = run_with_one_entry(temp.path());
+        run.root = temp.path().to_path_buf();
+        // Cancelling leaves files where they were rather than marking them terminal, so the
+        // card never settles — and whoever just clicked cancel is plainly already looking.
+        run.states = vec![FileState::Pending];
+        run.cancel.store(true, Ordering::Relaxed);
+        state.ingest_runs.push(run);
+
+        state.finish_settled_cards();
+
+        assert!(!state.ingest_finished);
     }
 
     #[test]

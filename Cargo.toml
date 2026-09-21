@@ -57,6 +57,9 @@ urlencoding = "2"
 notify = "8.2.0"
 # Camera RAW decode for card ingest. LGPL-2.1 — see NOTICE.
 rawler = "0.6"
+# Already in the tree via eframe; named directly so we can ask it for the HWND the
+# taskbar progress bar needs.
+raw-window-handle = "0.6"
 
 [build-dependencies]
 winres = "0.1"

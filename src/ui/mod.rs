@@ -683,6 +683,13 @@ pub struct AppState {
     pub manifest_writes: HashMap<CardId, ingest::ManifestWrite>,
     /// Next id handed to a card run.
     pub next_card_id: CardId,
+    /// The shell's taskbar button, for the ingest progress bar. `None` where the shell
+    /// would not give us the interface, which is not worth telling anyone about.
+    pub taskbar: Option<crate::taskbar::Taskbar>,
+    /// Whether connecting to it has been attempted, so a refusal is not retried per frame.
+    pub taskbar_tried: bool,
+    /// Set when the last running card settles; consumed to flash the taskbar button.
+    pub ingest_finished: bool,
 }
 
 /// A debounced re-validation request accumulated from filesystem events.
@@ -929,6 +936,9 @@ impl AppState {
             ingest_scans: HashMap::new(),
             ingest_pools: None,
             manifest_writes: HashMap::new(),
+            taskbar: None,
+            taskbar_tried: false,
+            ingest_finished: false,
             next_card_id: 1,
         };
         s.token_prompt_open = !s.config.has_access_token() && !s.config.can_refresh_access_token();
@@ -2509,7 +2519,7 @@ impl AppState {
         self.pump_periodic_notion_refresh();
         self.pump_file_watcher();
         self.pump_card_detection();
-        self.pump_ingest();
+        self.pump_ingest(ctx);
     }
 
     pub fn local_root_for(&self, t: AssetType) -> PathBuf {
