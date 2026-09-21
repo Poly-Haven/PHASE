@@ -122,16 +122,20 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Before anything else: a verified file whose manifest entry never reached the NAS
-        // is copied off the card all over again next run.
-        self.state.flush_manifests_on_exit();
-
         let mut cfg = self.state.config.clone();
         if let Some(size) = self.last_window_size {
             cfg.window_size = Some([size.x, size.y]);
         }
         cfg.window_pos = self.last_window_pos.map(|p| [p.x, p.y]);
         let _ = config::save(&cfg);
+
+        // A verified file whose manifest entry never reached the NAS is copied off the card
+        // all over again next run, so this has to happen before the process goes. It comes
+        // after the config save deliberately: this one writes to the NAS, where an
+        // unreachable share can block for tens of seconds per card, and the window is
+        // already gone by now — losing the saved layout to that wait would be a second bug
+        // on top of the first.
+        self.state.flush_manifests_on_exit();
 
         // The update already replaced our executable on disk, so simply
         // starting PHASE again runs the new version.

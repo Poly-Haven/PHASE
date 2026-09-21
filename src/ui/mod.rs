@@ -680,7 +680,7 @@ pub struct AppState {
     /// The shared copy/verify worker pools, started on the first ingest.
     pub ingest_pools: Option<Pools>,
     /// Manifest writes in flight, keyed by card id, so two never overlap.
-    pub manifest_writes: HashMap<CardId, Receiver<()>>,
+    pub manifest_writes: HashMap<CardId, ingest::ManifestWrite>,
     /// Next id handed to a card run.
     pub next_card_id: CardId,
 }

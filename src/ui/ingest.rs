@@ -7,13 +7,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{colors, layout, table::fmt_bytes, AppState, Screen};
-use crate::ingest::job::{CardProgress, CardRun, FileState, IngestMsg, Plan, Pools, Throughput};
+use crate::ingest::job::{
+    CardId, CardProgress, CardRun, FileState, IngestMsg, Plan, Pools, Throughput,
+};
 use crate::ingest::manifest::Manifest;
 use crate::ingest::scan::CardScan;
 use crate::ingest::{job, log as card_log, scan};
@@ -31,6 +33,17 @@ pub struct Prepared {
     pub scan: CardScan,
     pub manifest: Manifest,
     pub plans: Vec<Plan>,
+}
+
+/// A manifest write running on a background thread.
+pub struct ManifestWrite {
+    /// Entries this write is carrying. They are taken off the card's outstanding count
+    /// when the write starts and put back if it turns out not to have landed, so
+    /// `unflushed` always means "entries not known to be on disk".
+    entries: usize,
+    /// `true` once the manifest is on disk, `false` if the save failed.
+    landed: Receiver<bool>,
+    thread: thread::JoinHandle<()>,
 }
 
 impl AppState {
@@ -407,21 +420,52 @@ impl AppState {
             return;
         }
         let (id, manifest, dest_dir) = (run.id, run.manifest.clone(), run.dest_dir.clone());
-        run.unflushed = 0;
+        // Taken, not cleared: new entries counted from here belong to the *next* write, and
+        // `pump_manifest_writes` puts these back if this one does not land. Zeroing
+        // regardless of the outcome would make a failed write look like a successful one,
+        // and the entries would never be retried.
+        let entries = std::mem::take(&mut run.unflushed);
         run.last_flush = Instant::now();
         let (tx, rx) = channel();
-        thread::spawn(move || {
-            if let Err(err) = manifest.save(&dest_dir) {
-                log::warn!("Could not write ingest manifest in {}: {err}", dest_dir.display());
-            }
-            let _ = tx.send(());
+        let thread = thread::spawn(move || {
+            let landed = match manifest.save(&dest_dir) {
+                Ok(()) => true,
+                Err(err) => {
+                    log::warn!("Could not write ingest manifest in {}: {err}", dest_dir.display());
+                    false
+                }
+            };
+            let _ = tx.send(landed);
         });
-        self.manifest_writes.insert(id, rx);
+        self.manifest_writes.insert(
+            id,
+            ManifestWrite {
+                entries,
+                landed: rx,
+                thread,
+            },
+        );
     }
 
     fn pump_manifest_writes(&mut self) {
-        self.manifest_writes
-            .retain(|_, rx| rx.try_recv().is_err());
+        let mut lost: Vec<(CardId, usize)> = Vec::new();
+        self.manifest_writes.retain(|id, write| match write.landed.try_recv() {
+            Ok(true) => false,
+            // Either the save failed, or the writer died without reporting — both mean
+            // those entries are not on disk. `Disconnected` especially must not be read as
+            // "still running": the entry would stay in the map forever and `flush_manifest`
+            // would skip this card for the rest of the session.
+            Ok(false) | Err(TryRecvError::Disconnected) => {
+                lost.push((*id, write.entries));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+        });
+        for (id, entries) in lost {
+            if let Some(run) = self.ingest_runs.iter_mut().find(|run| run.id == id) {
+                run.unflushed += entries;
+            }
+        }
     }
 
     /// Write every outstanding manifest before the process goes away.
@@ -430,23 +474,42 @@ impl AppState {
     /// an entry that is not on disk means the file is copied again from the card next run
     /// even though a verified copy is already sitting on the NAS. Synchronous on purpose:
     /// a thread spawned here would be killed with the process.
-    pub fn flush_manifests_on_exit(&mut self) {
+    pub(crate) fn flush_manifests_on_exit(&mut self) {
+        // Let any background write finish before writing over it. `save_text_atomically`
+        // derives its temp path from the target, so two writers on one manifest fight over
+        // the same `.tmp` file — and the one that loses is this one, carrying the newest
+        // entries. Anything that did not land goes back on the outstanding count so the
+        // write below picks it up.
+        let in_flight: Vec<(CardId, ManifestWrite)> = self.manifest_writes.drain().collect();
+        for (id, write) in in_flight {
+            let finished = write.thread.join().is_ok();
+            if finished && matches!(write.landed.try_recv(), Ok(true)) {
+                continue;
+            }
+            if let Some(run) = self.ingest_runs.iter_mut().find(|run| run.id == id) {
+                run.unflushed += write.entries;
+            }
+        }
+
         for run in &mut self.ingest_runs {
+            // Sound as a dirty flag now that it is only cleared by a write that landed.
             if run.unflushed == 0 {
                 continue;
             }
             match run.manifest.save(&run.dest_dir) {
-                Ok(()) => log::info!(
-                    "Wrote {} ingest manifest entries for {} on exit",
-                    run.manifest.entries.len(),
-                    run.card_name
-                ),
+                Ok(()) => {
+                    log::info!(
+                        "Wrote {} ingest manifest entries for {} on exit",
+                        run.manifest.entries.len(),
+                        run.card_name
+                    );
+                    run.unflushed = 0;
+                }
                 Err(err) => log::warn!(
                     "Could not write ingest manifest in {} on exit: {err}",
                     run.dest_dir.display()
                 ),
             }
-            run.unflushed = 0;
         }
     }
 
@@ -1192,6 +1255,169 @@ mod tests {
         // A fast destination can outrun the clock, so the count is still a backstop.
         assert!(AppState::should_flush(MANIFEST_FLUSH_EVERY, Duration::ZERO, false));
         assert!(AppState::should_flush(1, Duration::ZERO, true));
+    }
+
+    /// A card with exactly one entry recorded and not yet written to disk.
+    fn run_with_one_entry(dest_dir: &std::path::Path) -> CardRun {
+        let mut manifest = Manifest::default();
+        manifest.insert(
+            std::path::Path::new("DCIM/100/IMG_1.NEF"),
+            crate::ingest::manifest::Entry {
+                src_size: 50,
+                src_mtime: 1_700_000_000,
+                dst_size: 50,
+                dst_mtime: 1_700_000_000,
+                blake3: "abc123".into(),
+                thumb: None,
+                camera: None,
+            },
+        );
+        CardRun {
+            id: 1,
+            drive_letter: 'F',
+            card_name: "512GB_53852d".into(),
+            card_signature: "sig".into(),
+            root: PathBuf::from("F:\\"),
+            dest_dir: dest_dir.to_path_buf(),
+            scan: CardScan::default(),
+            states: Vec::new(),
+            busy_since: Vec::new(),
+            errors: HashMap::new(),
+            manifest,
+            progress: Arc::new(CardProgress::default()),
+            throughput: Throughput::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            unflushed: 1,
+            last_flush: Instant::now(),
+            started: true,
+            logged: false,
+        }
+    }
+
+    #[test]
+    fn closing_mid_ingest_writes_the_outstanding_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = crate::ui::tests::test_state();
+        state.ingest_runs.push(run_with_one_entry(temp.path()));
+
+        state.flush_manifests_on_exit();
+
+        assert_eq!(Manifest::load(temp.path()).entries.len(), 1);
+        assert_eq!(state.ingest_runs[0].unflushed, 0);
+    }
+
+    #[test]
+    fn an_exit_write_that_fails_leaves_its_entries_outstanding() {
+        // A plain file where the card's ingest directory should be, so create_dir_all fails.
+        let temp = tempfile::tempdir().unwrap();
+        let blocked = temp.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+
+        let mut state = crate::ui::tests::test_state();
+        state.ingest_runs.push(run_with_one_entry(&blocked));
+
+        state.flush_manifests_on_exit();
+
+        assert_eq!(
+            state.ingest_runs[0].unflushed, 1,
+            "a write that did not land must not look like one that did"
+        );
+    }
+
+    #[test]
+    fn a_background_write_that_failed_puts_its_entries_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = crate::ui::tests::test_state();
+        let mut run = run_with_one_entry(temp.path());
+        // flush_manifest has already taken them; the write is what reports the outcome.
+        run.unflushed = 0;
+        let id = run.id;
+        state.ingest_runs.push(run);
+
+        let (tx, landed) = channel();
+        tx.send(false).unwrap();
+        state.manifest_writes.insert(
+            id,
+            ManifestWrite {
+                entries: 7,
+                landed,
+                thread: thread::spawn(|| {}),
+            },
+        );
+
+        state.pump_manifest_writes();
+
+        assert!(state.manifest_writes.is_empty(), "a finished write must be cleared");
+        assert_eq!(state.ingest_runs[0].unflushed, 7);
+    }
+
+    #[test]
+    fn a_writer_that_dies_without_reporting_does_not_wedge_the_card() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = crate::ui::tests::test_state();
+        let mut run = run_with_one_entry(temp.path());
+        run.unflushed = 0;
+        let id = run.id;
+        state.ingest_runs.push(run);
+
+        // Sender dropped without sending, as a panicking writer would leave it. try_recv
+        // reports Disconnected, not Empty — reading that as "still running" would keep the
+        // entry in the map forever and flush_manifest would then skip this card for the
+        // rest of the session, which is the very data loss this all exists to prevent.
+        let (tx, landed) = channel::<bool>();
+        drop(tx);
+        state.manifest_writes.insert(
+            id,
+            ManifestWrite {
+                entries: 3,
+                landed,
+                thread: thread::spawn(|| {}),
+            },
+        );
+
+        state.pump_manifest_writes();
+
+        assert!(state.manifest_writes.is_empty());
+        assert_eq!(state.ingest_runs[0].unflushed, 3);
+    }
+
+    #[test]
+    fn an_exit_flush_waits_for_the_background_write_it_would_race() {
+        // Both writers derive the same `.tmp` path from the target, so overlapping them
+        // loses one of the two. The exit flush must join before writing.
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = crate::ui::tests::test_state();
+        let run = run_with_one_entry(temp.path());
+        let id = run.id;
+        state.ingest_runs.push(run);
+
+        let (tx, landed) = channel();
+        let dest = temp.path().to_path_buf();
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let flag = writer_done.clone();
+        state.manifest_writes.insert(
+            id,
+            ManifestWrite {
+                entries: 4,
+                landed,
+                thread: thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(100));
+                    let _ = Manifest::default().save(&dest);
+                    flag.store(true, Ordering::SeqCst);
+                    let _ = tx.send(true);
+                }),
+            },
+        );
+
+        state.flush_manifests_on_exit();
+
+        assert!(
+            writer_done.load(Ordering::SeqCst),
+            "the exit flush wrote while a background write was still going"
+        );
+        // And the exit write, holding the newer entry, is the one left standing.
+        assert_eq!(Manifest::load(temp.path()).entries.len(), 1);
+        assert!(state.manifest_writes.is_empty());
     }
 
     #[test]

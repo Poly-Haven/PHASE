@@ -11,7 +11,7 @@ use crate::notion::{Asset, AssetList, AssetStatus, StatusGroup};
 
 use super::TransferKind;
 
-fn test_state() -> super::AppState {
+pub(super) fn test_state() -> super::AppState {
     let current_type = super::AssetType::Hdris;
     let mut assets_by_type = HashMap::new();
     assets_by_type.insert(
