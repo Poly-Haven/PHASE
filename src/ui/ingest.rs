@@ -57,7 +57,7 @@ impl AppState {
             // An empty reader slot still reports as removable, and querying it would
             // otherwise pop the shell's "please insert a disk" dialog.
             removable_media::suppress_no_media_dialogs();
-            let cards = removable_media::list_removable_drives()
+            let cards = removable_media::list_card_drives()
                 .into_iter()
                 .filter_map(removable_media::fingerprint)
                 .collect();
@@ -151,6 +151,9 @@ impl AppState {
         self.ingest_runs.retain(|run| run.is_running());
         self.ingest_scans.clear();
         self.removable_cards.clear();
+        // A drive rejected for having no DCIM folder is only re-examined on request, so
+        // this button is the way to say one has appeared.
+        removable_media::forget_dcim_cache();
         self.next_card_scan_at = Instant::now();
     }
 

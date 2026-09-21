@@ -60,11 +60,20 @@ a shoot, so the ingested copy is often the only copy — which is why every stag
 trusts, one bad file never aborts a run, nothing is dropped without being counted, and a
 `phase_log.txt` is left on the card saying whether it is **safe to format**.
 
-- **Detection** — `removable_media::{list_removable_drives, fingerprint}` polled on a background
+- **Detection** — `removable_media::{list_card_drives, fingerprint}` polled on a background
   thread every 2s focused / 15s not, guarded against stacking. Polling threads must call
   `suppress_no_media_dialogs()`: an empty reader slot still reports `DRIVE_REMOVABLE`, and querying
   it otherwise raises the shell's "please insert a disk" modal. Identity is `signature`; the folder
   name is `friendly_name` (`120GB_671658`). Reformatting a card changes its identity by design.
+  - **`DRIVE_REMOVABLE` is not enough.** CFexpress readers are USB-to-NVMe bridges and hand the
+    card over as an ordinary **fixed** disk — the Transcend TS-RDE2 reports `DRIVE_FIXED`, so the
+    original filter missed a 512 GB card of NEFs entirely and silently. A fixed disk therefore also
+    qualifies when `IOCTL_STORAGE_QUERY_PROPERTY` puts it on a hot-pluggable bus (USB/SD/MMC/1394)
+    **and** its root holds a `DCIM` folder. Nothing at the device layer separates such a reader
+    from a USB SSD, so the `DCIM` check (DCF makes every camera write it) is what stops an external
+    backup drive being offered as a card. Removable media skips that check, so a blank card still
+    appears as an empty one. The verdict is cached per (drive letter, volume serial) so a
+    spun-down USB disk is not woken every poll; the refresh button calls `forget_dcim_cache()`.
 - **Scan** — deep walk, extension allowlist (`RAW_EXTENSIONS` / `STILL_EXTENSIONS`; `bmp` is
   deliberately excluded because Magic Lantern installs a folder of them). **JPEGs are dropped when a
   RAW of the same stem sits in the same directory** — per-directory on purpose, since two image
