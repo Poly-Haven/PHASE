@@ -1,6 +1,6 @@
 [package]
 name = "phase"
-version = "1.8.3"
+version = "1.9.0"
 edition = "2021"
 description = "PHASE — internal asset pipeline tool"
 license = "GPL-3.0-or-later"
