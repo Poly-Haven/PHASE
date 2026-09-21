@@ -179,12 +179,14 @@ pub fn draw(state: &mut AppState, ui: &mut egui::Ui) {
                 }
             }
 
-            // Only offered when there is actually a card in a reader. In a right-to-left
-            // layout this lands to the left of the two icons whose position people already
-            // know.
-            if !state.removable_cards.is_empty() {
+            // Offered when there is a card in a reader, and also whenever an ingest is
+            // still running — a card pulled mid-copy leaves a run with no card, and that
+            // is precisely when the way back to it matters most. In a right-to-left layout
+            // this lands to the left of the two icons whose position people already know.
+            let ingesting = state.ingest_button_progress();
+            if !state.removable_cards.is_empty() || ingesting.is_some() {
                 ui.add_space(layout::TOP_BAR_ACTION_GAP);
-                if ingest_button(ui, state.removable_cards.len()).clicked() {
+                if ingest_button(ui, state.removable_cards.len(), ingesting).clicked() {
                     state.screen = Screen::Ingest;
                 }
             }
@@ -193,11 +195,15 @@ pub fn draw(state: &mut AppState, ui: &mut egui::Ui) {
 }
 
 /// The bold green call to action that takes over the window.
-fn ingest_button(ui: &mut egui::Ui, cards: usize) -> egui::Response {
-    let label = if cards > 1 {
-        format!("INGEST {cards} CARDS")
-    } else {
-        "INGEST CARD".to_string()
+///
+/// Doubles as the only sign an ingest is still going once someone has pressed Back: a copy
+/// runs for the better part of an hour, and the main screen otherwise looks exactly as it
+/// does when nothing is happening.
+fn ingest_button(ui: &mut egui::Ui, cards: usize, progress: Option<f32>) -> egui::Response {
+    let label = match progress {
+        Some(fraction) => format!("INGESTING · {}%", (fraction * 100.0).round() as u32),
+        None if cards > 1 => format!("INGEST {cards} CARDS"),
+        None => "INGEST CARD".to_string(),
     };
     let font = egui::FontId::proportional(layout::INGEST_BUTTON_TEXT_SIZE);
     let text_width = ui.fonts(|fonts| {
@@ -219,6 +225,35 @@ fn ingest_button(ui: &mut egui::Ui, cards: usize) -> egui::Response {
         } else {
             super::colors::INGEST
         };
+        if let Some(fraction) = progress {
+            // The same left-to-right wash a transfer gives its row on the main screen, so
+            // the same idea looks the same in both places. Drawn as the whole pill behind a
+            // clip rather than as its own rounded rect: that keeps the leading edge a clean
+            // vertical cut instead of a lens, and the trailing end exactly the pill's curve.
+            let filled = egui::Rect::from_min_size(
+                rect.min,
+                egui::vec2(rect.width() * fraction.clamp(0.0, 1.0), rect.height()),
+            );
+            let breath = (ui.input(|i| i.time) as f32 * std::f32::consts::TAU
+                / layout::INGEST_BUTTON_PULSE_SECONDS)
+                .sin()
+                * 0.5
+                + 0.5;
+            let (low, high) = layout::INGEST_BUTTON_WASH_ALPHA;
+            let alpha = low as f32 + (high - low) as f32 * breath;
+            let wash = egui::Color32::from_rgba_unmultiplied(
+                tint.r(),
+                tint.g(),
+                tint.b(),
+                alpha.round() as u8,
+            );
+            ui.painter()
+                .with_clip_rect(filled.intersect(ui.clip_rect()))
+                .rect_filled(rect, rect.height() / 2.0, wash);
+            // Nothing else on the main screen is animating, so without this the wash only
+            // moves when something happens to cause a frame.
+            ui.ctx().request_repaint();
+        }
         ui.painter()
             .rect_stroke(rect, rect.height() / 2.0, egui::Stroke::new(1.0, tint));
         // `text` rather than a pre-laid galley, which would carry its own colour and ignore
@@ -226,8 +261,13 @@ fn ingest_button(ui: &mut egui::Ui, cards: usize) -> egui::Response {
         ui.painter()
             .text(rect.center(), egui::Align2::CENTER_CENTER, &label, font, tint);
     }
+    let hint = if progress.is_some() {
+        "Show the ingest in progress"
+    } else {
+        "Copy photos off the inserted memory card"
+    };
     response
-        .on_hover_text("Copy photos off the inserted memory card")
+        .on_hover_text(hint)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

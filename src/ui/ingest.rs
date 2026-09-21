@@ -350,6 +350,24 @@ impl AppState {
         self.taskbar = taskbar::Taskbar::new(hwnd);
     }
 
+    /// How far the running ingests are, for the main screen's button, or `None` when
+    /// nothing is copying.
+    ///
+    /// Scanning deliberately does not count. The button exists to say "a copy you started
+    /// is still going"; a card being checked is not that, and has not been asked for.
+    pub(super) fn ingest_button_progress(&self) -> Option<f32> {
+        let (done, total) = copying_bytes(&self.ingest_runs);
+        // A run that has only just started has a total but no bytes yet, and must still
+        // report as running rather than as nothing at all.
+        if !self.ingest_runs.iter().any(|run| run.is_running()) {
+            return None;
+        }
+        if total == 0 {
+            return Some(0.0);
+        }
+        Some(done.min(total) as f32 / total as f32)
+    }
+
     /// Mirror ingest onto the taskbar button: how far along while cards are copying, and a
     /// flash when the last one finishes.
     fn pump_taskbar(&mut self, ctx: &egui::Context) {
@@ -709,13 +727,7 @@ use super::{MANIFEST_FLUSH_EVERY, MANIFEST_FLUSH_INTERVAL};
 /// first half-minute, since `bytes_verified` only moves when a whole 50 MB file lands,
 /// whereas `bytes_done` climbs with every chunk.
 fn ingest_progress(runs: &[CardRun], scans: &HashMap<String, ScanJob>) -> taskbar::Progress {
-    let active = runs.iter().filter(|run| run.is_running());
-    let (mut done, mut total) = (0u64, 0u64);
-    for run in active {
-        done += run.progress.bytes_done.load(Ordering::Relaxed);
-        done += run.progress.bytes_verified.load(Ordering::Relaxed);
-        total += 2 * run.progress.bytes_total.load(Ordering::Relaxed);
-    }
+    let (done, total) = copying_bytes(runs);
     if total > 0 {
         return taskbar::Progress::Fraction { done, total };
     }
@@ -736,6 +748,20 @@ fn ingest_progress(runs: &[CardRun], scans: &HashMap<String, ScanJob>) -> taskba
         done: scanning.iter().map(|run| run.scanned_upto as u64).sum(),
         total: scanning.iter().map(|run| run.scan.files.len() as u64).sum(),
     }
+}
+
+/// Copied-and-verified bytes over every running card, against twice their byte totals.
+///
+/// One definition, used by both the taskbar bar and the main screen's button, because two
+/// readouts of one job disagreeing about how far along it is would be worse than either.
+fn copying_bytes(runs: &[CardRun]) -> (u64, u64) {
+    let (mut done, mut total) = (0u64, 0u64);
+    for run in runs.iter().filter(|run| run.is_running()) {
+        done += run.progress.bytes_done.load(Ordering::Relaxed);
+        done += run.progress.bytes_verified.load(Ordering::Relaxed);
+        total += 2 * run.progress.bytes_total.load(Ordering::Relaxed);
+    }
+    (done, total)
 }
 
 /// Free space on the volume holding `path`, if it can be determined.
@@ -1856,6 +1882,56 @@ mod tests {
             ingest_progress(&state.ingest_runs, &state.ingest_scans),
             taskbar::Progress::Fraction { done: 2, total: 8 }
         );
+    }
+
+    #[test]
+    fn the_menu_button_reports_how_far_the_running_ingests_are() {
+        let mut state = crate::ui::tests::test_state();
+        // Half the copying done, none of the verifying: a quarter of the whole job.
+        state.ingest_runs.push(running_run(1, 50, 0, 100));
+
+        assert_eq!(state.ingest_button_progress(), Some(0.25));
+    }
+
+    #[test]
+    fn the_menu_button_reports_nothing_when_no_copy_is_running() {
+        let mut state = crate::ui::tests::test_state();
+        assert_eq!(state.ingest_button_progress(), None, "no cards at all");
+
+        let mut finished = running_run(1, 100, 100, 100);
+        finished.states = vec![FileState::Done];
+        state.ingest_runs.push(finished);
+        assert_eq!(
+            state.ingest_button_progress(),
+            None,
+            "a finished card is not an ingest in progress"
+        );
+    }
+
+    #[test]
+    fn a_just_started_ingest_reports_zero_rather_than_nothing() {
+        // It has a total but no bytes yet. Reporting None would hide the button in the
+        // seconds right after the click, which is when it is most reassuring.
+        let mut state = crate::ui::tests::test_state();
+        state.ingest_runs.push(running_run(1, 0, 0, 0));
+
+        assert_eq!(state.ingest_button_progress(), Some(0.0));
+    }
+
+    #[test]
+    fn the_button_and_the_taskbar_never_disagree() {
+        let mut state = crate::ui::tests::test_state();
+        state.ingest_runs.push(running_run(1, 30, 10, 100));
+        state.ingest_runs.push(running_run(2, 70, 50, 300));
+
+        let button = state.ingest_button_progress().unwrap();
+        let taskbar::Progress::Fraction { done, total } =
+            ingest_progress(&state.ingest_runs, &state.ingest_scans)
+        else {
+            panic!("a running ingest should report a fraction");
+        };
+
+        assert!((button - done as f32 / total as f32).abs() < f32::EPSILON);
     }
 
     #[test]

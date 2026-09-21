@@ -102,6 +102,14 @@ pub const INGEST_PULSE_SECONDS: f32 = 0.8;
 pub const INGEST_PULSE_LIGHTEN: f32 = 0.3;
 pub const INGEST_BUTTON_TEXT_SIZE: f32 = 12.0;
 pub const INGEST_BUTTON_PADDING_X: f32 = 10.0;
+/// Period of the breathing wash on the menu button while an ingest runs in the background.
+///
+/// Slower than the grid's pulse on purpose. A square in a field of two thousand needs to
+/// catch the eye; a single control in the top bar that beat that fast would just nag.
+pub const INGEST_BUTTON_PULSE_SECONDS: f32 = 1.8;
+/// Alpha the button's progress wash breathes between, either side of the 51 that
+/// `colors::colored_background` uses for a transfer washing its row.
+pub const INGEST_BUTTON_WASH_ALPHA: (u8, u8) = (34, 68);
 /// The back chevron is drawn larger than its label; the glyph sits well below cap height.
 pub const INGEST_BACK_CHEVRON_SIZE: f32 = 20.0;
 pub const INGEST_BACK_GAP: f32 = 5.0;
