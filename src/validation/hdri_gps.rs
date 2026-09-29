@@ -189,8 +189,10 @@ pub(crate) fn run(ctx: &ValidationContext) -> Vec<Finding> {
             Some(distance) if distance > MAX_DISTANCE_M => vec![Finding {
                 severity: Severity::Warning,
                 text: format!(
-                    "Raw GPS differs from Notion by {}",
-                    format_distance(distance)
+                    "Raw GPS differs from Notion by {} ({:.6}, {:.6})",
+                    format_distance(distance),
+                    raw.0,
+                    raw.1
                 ),
                 dismiss_id: Some("hdri-gps-mismatch"),
                 action: None,
@@ -332,7 +334,7 @@ mod tests {
         assert!(run(&context(temp.path(), Some("-34.324188, 21.507299"))).is_empty());
         assert_eq!(
             run(&context(temp.path(), Some("-34.324208, 21.507299")))[0].text,
-            "Raw GPS differs from Notion by 102m"
+            "Raw GPS differs from Notion by 102m (-34.323298, 21.507299)"
         );
         let findings = run(&context(temp.path(), Some("-34.391473, 21.429295")));
         assert_eq!(findings.len(), 1);
@@ -340,7 +342,7 @@ mod tests {
         assert!(findings[0]
             .text
             .starts_with("Raw GPS differs from Notion by "));
-        assert!(findings[0].text.ends_with("km"));
+        assert!(findings[0].text.ends_with("km (-34.323298, 21.507299)"));
     }
 
     #[test]
