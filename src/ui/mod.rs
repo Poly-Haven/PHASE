@@ -12,10 +12,15 @@ pub mod layout;
 mod loading_indicator;
 mod menu;
 mod scripts;
+pub(crate) mod sort;
 mod status_groups;
 pub mod table;
 mod textures;
 mod thumbnails;
+#[cfg(test)]
+mod playground_run;
+#[cfg(test)]
+mod visual;
 
 pub use textures::*;
 
@@ -59,6 +64,12 @@ const NOTION_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// there is both a side effect and a source of flakiness.
 const CARD_DETECTION_ENABLED: bool = !cfg!(test);
 
+/// Card detection is also off in the playground, whose ingest root is not where a real
+/// card should be copied to.
+fn card_detection_enabled() -> bool {
+    CARD_DETECTION_ENABLED && crate::playground::dir().is_none()
+}
+
 /// How often PHASE looks for inserted memory cards while the window has focus. Cheap
 /// enough to be responsive: a bitmask syscall plus two volume queries per drive.
 const CARD_SCAN_INTERVAL_ACTIVE: Duration = Duration::from_secs(2);
@@ -90,6 +101,8 @@ pub enum Screen {
     #[default]
     Main,
     Ingest,
+    /// Sorting ingested photos into their To-do assets.
+    Sort,
 }
 
 /// What the periodic Notion refresh should do this frame.
@@ -696,6 +709,8 @@ pub struct AppState {
     pub taskbar_tried: bool,
     /// Set when the last running card settles; consumed to flash the taskbar button.
     pub ingest_finished: bool,
+    /// The sort screen, and the count of files waiting for it.
+    pub sort: sort::SortScreen,
 }
 
 /// A debounced re-validation request accumulated from filesystem events.
@@ -740,7 +755,7 @@ fn normalize_author_filters(filters: &mut Vec<String>) {
     filters.dedup();
 }
 
-pub(super) fn asset_author_source(asset: &Asset) -> String {
+pub(crate) fn asset_author_source(asset: &Asset) -> String {
     if !asset.author_profiles.is_empty() {
         return asset
             .author_profiles
@@ -947,6 +962,7 @@ impl AppState {
             taskbar_tried: false,
             ingest_finished: false,
             next_card_id: 1,
+            sort: sort::SortScreen::default(),
         };
         s.token_prompt_open = !s.config.has_access_token() && !s.config.can_refresh_access_token();
         s.token_input.clear();
@@ -964,6 +980,7 @@ impl AppState {
         s.start_thumbnail_cleanup();
         s.start_update_check();
         s.start_changelog_fetch(last_run_version.as_deref());
+        s.start_sort_count();
         s
     }
 
@@ -2126,6 +2143,7 @@ impl AppState {
                                     Some(format!("Failed to save refreshed login: {err}"));
                             }
                         }
+                        self.sort.cards_stale = true;
                         if cursor_guard {
                             // Buffer — apply once the cursor has been idle for 2s.
                             self.pending_notion.insert(t, list);
@@ -2234,6 +2252,7 @@ impl AppState {
                                     Some(format!("Failed to save refreshed login: {err}"));
                             }
                         }
+                        self.sort.cards_stale = true;
                         // Update the slug in the asset list to match the renamed title.
                         if let Some(AssetListState::Loaded(list)) =
                             self.assets_by_type.get_mut(&key.asset_type)
@@ -2561,6 +2580,7 @@ impl AppState {
         self.pump_file_watcher();
         self.pump_card_detection();
         self.pump_ingest(ctx);
+        self.pump_sort(ctx);
     }
 
     pub fn local_root_for(&self, t: AssetType) -> PathBuf {
@@ -2633,6 +2653,15 @@ impl AppState {
     /// background thread. That request used to run on the UI thread, which
     /// stalled the frame every time credentials were refreshed.
     pub fn refresh_logged_in_identity(&mut self) {
+        if crate::playground::dir().is_some() {
+            self.logged_in_identity = Some(LoggedInIdentity {
+                name: "Playground".into(),
+                user_id: "playground".into(),
+                role: "Admin".into(),
+            });
+            self.identity_rx = None;
+            return;
+        }
         if !self.config.has_access_token() {
             self.logged_in_identity = None;
             self.identity_rx = None;
@@ -2927,10 +2956,31 @@ fn draw_status_bar(state: &mut AppState, ctx: &egui::Context) {
                     draw_status_bar_primary(state, ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         draw_version_status(state, ui);
+                        if let Some(dir) = crate::playground::dir() {
+                            draw_playground_chip(ui, dir);
+                        }
                     });
                 });
             });
     });
+}
+
+/// Impossible to miss, so nobody takes the playground for the real thing.
+fn draw_playground_chip(ui: &mut egui::Ui, dir: &std::path::Path) {
+    let font = egui::FontId::proportional(layout::INGEST_BUTTON_TEXT_SIZE);
+    let label = "PLAYGROUND";
+    let width = ui.fonts(|f| f.layout_no_wrap(label.into(), font.clone(), egui::Color32::WHITE).rect.width());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width + layout::INGEST_BUTTON_PADDING_X * 2.0, layout::STATUS_PILL_HEIGHT),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(rect, rect.height() / 2.0, colors::PLAYGROUND);
+    ui.painter()
+        .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, egui::Color32::WHITE);
+    response.on_hover_text(format!(
+        "Everything here is in {}. Notion changes are written to its fixtures, not to Notion.",
+        dir.display()
+    ));
 }
 
 pub(super) fn slug_matches_search(slug: &str, query: &str) -> bool {
@@ -3132,6 +3182,7 @@ pub fn draw(state: &mut AppState, ctx: &egui::Context) {
     let central = egui::CentralPanel::default().show(ctx, |ui| match state.screen {
         Screen::Main => table::draw(state, ui),
         Screen::Ingest => ingest::draw(state, ui),
+        Screen::Sort => sort::draw(state, ui),
     });
 
     // Track cursor movement inside the table panel for the 2s safety guard. The ingest
@@ -3172,6 +3223,7 @@ pub fn draw(state: &mut AppState, ctx: &egui::Context) {
         || !state.script_jobs.is_empty()
         || !state.script_queue.is_empty()
         || state.ingest_busy()
+        || state.sort.count_rx.is_some()
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }

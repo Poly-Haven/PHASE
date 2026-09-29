@@ -175,6 +175,78 @@ pub fn file_earmark_zip_texture(ctx: &egui::Context) -> egui::TextureHandle {
         .clone()
 }
 
+/// Icons drawn at 10 to 16 points. Rendered at the usual 4x and shrunk by the GPU
+/// (bilinear, and egui has no mipmaps) their thin strokes fall between samples and they
+/// come out as a few dots, so each is rasterised at the physical size it is drawn at, as
+/// `copy_icon_texture` does. Draw them with [`small_icon`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SmallIcon {
+    ChevronRight,
+    ChevronDown,
+    ChevronLeft,
+    CaretUp,
+    CaretDown,
+    XCircle,
+    Scissors,
+    Undo,
+    Redo,
+    ArrowRight,
+    Merge,
+    X,
+}
+
+impl SmallIcon {
+    fn source(self) -> (&'static [u8], &'static str) {
+        match self {
+            SmallIcon::ChevronRight => (include_bytes!("../assets/chevron-right.svg"), "chevron-right.svg"),
+            SmallIcon::ChevronDown => (include_bytes!("../assets/chevron-down.svg"), "chevron-down.svg"),
+            SmallIcon::ChevronLeft => (include_bytes!("../assets/chevron-left.svg"), "chevron-left.svg"),
+            SmallIcon::CaretUp => (include_bytes!("../assets/caret-up-fill.svg"), "caret-up-fill.svg"),
+            SmallIcon::CaretDown => (include_bytes!("../assets/caret-down-fill.svg"), "caret-down-fill.svg"),
+            SmallIcon::XCircle => (include_bytes!("../assets/x-circle-fill.svg"), "x-circle-fill.svg"),
+            SmallIcon::Scissors => (include_bytes!("../assets/scissors.svg"), "scissors.svg"),
+            SmallIcon::Undo => (include_bytes!("../assets/arrow-counterclockwise.svg"), "arrow-counterclockwise.svg"),
+            SmallIcon::Redo => (include_bytes!("../assets/arrow-clockwise.svg"), "arrow-clockwise.svg"),
+            SmallIcon::ArrowRight => (include_bytes!("../assets/arrow-right-short.svg"), "arrow-right-short.svg"),
+            SmallIcon::Merge => (include_bytes!("../assets/arrows-collapse.svg"), "arrows-collapse.svg"),
+            SmallIcon::X => (include_bytes!("../assets/x.svg"), "x.svg"),
+        }
+    }
+}
+
+/// `icon` rasterised `display_pts` points square at the current scale, and its size in
+/// physical pixels. Cached per icon and pixel size, so a DPI change re-renders it.
+pub fn small_icon_texture(ctx: &egui::Context, icon: SmallIcon, display_pts: f32) -> (egui::TextureHandle, u32) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CACHE: RefCell<HashMap<(SmallIcon, u32), egui::TextureHandle>> = RefCell::new(HashMap::new());
+    }
+    let px = ((display_pts * ctx.pixels_per_point()).round() as u32).max(1);
+    let texture = CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry((icon, px))
+            .or_insert_with(|| {
+                let (bytes, name) = icon.source();
+                load_svg_texture_to_px(ctx, bytes, name, name, px)
+            })
+            .clone()
+    });
+    (texture, px)
+}
+
+/// Paint `icon`, tinted, centred on `center` and snapped to the pixel grid so it is shown
+/// texel for pixel. Returns where it went.
+pub fn small_icon(painter: &egui::Painter, icon: SmallIcon, center: egui::Pos2, display_pts: f32, tint: egui::Color32) -> egui::Rect {
+    let (texture, _) = small_icon_texture(painter.ctx(), icon, display_pts);
+    let size = texture.size_vec2() / painter.ctx().pixels_per_point();
+    let min = painter.round_pos_to_pixels(center - size / 2.0);
+    let rect = egui::Rect::from_min_size(min, size);
+    painter.image(texture.id(), rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
+    rect
+}
+
 pub fn load_svg_texture(
     ctx: &egui::Context,
     bytes: &[u8],

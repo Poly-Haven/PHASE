@@ -65,7 +65,7 @@ pub struct ManifestWrite {
 impl AppState {
     /// Poll for inserted cards, and drain a finished poll into `removable_cards`.
     pub(super) fn pump_card_detection(&mut self) {
-        if !super::CARD_DETECTION_ENABLED {
+        if !super::card_detection_enabled() {
             return;
         }
         if let Some(cards) = self.card_scan_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -181,6 +181,7 @@ impl AppState {
             return;
         };
         let (root, dest_dir) = (run.root.clone(), run.dest_dir.clone());
+        let prod_root = self.config.prod_root.clone();
         let (tx, rx) = channel();
         let scanned = Arc::new(AtomicUsize::new(0));
         let counter = scanned.clone();
@@ -205,7 +206,7 @@ impl AppState {
             for (batch, files) in scan.files.chunks(SCAN_BATCH).enumerate() {
                 let plans = files
                     .iter()
-                    .map(|file| job::plan_for(file, &dest_dir, &manifest))
+                    .map(|file| job::plan_for(file, &dest_dir, &prod_root, &manifest))
                     .collect();
                 let msg = ScanMsg::Resolved {
                     from: batch * SCAN_BATCH,
@@ -546,6 +547,9 @@ impl AppState {
         let any_settled = !to_log.is_empty();
         for index in to_log {
             self.write_card_log(index);
+        }
+        if any_settled {
+            self.start_sort_count();
         }
 
         // A card reaching its terminal state with nothing else still going means the whole
@@ -1489,6 +1493,8 @@ mod tests {
                 blake3: "abc123".into(),
                 thumb: None,
                 camera: None,
+                sorted_to: Vec::new(),
+                ignored: false,
             },
         );
         CardRun {

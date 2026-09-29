@@ -115,6 +115,7 @@ pub(super) fn test_state() -> super::AppState {
         taskbar: None,
         taskbar_tried: false,
         ingest_finished: false,
+        sort: super::sort::SortScreen::default(),
         next_card_id: 1,
     }
 }
@@ -193,6 +194,7 @@ fn asset(slug: &str, author: &str, group: StatusGroup) -> Asset {
             sort_order: 0,
         }),
         properties: Default::default(),
+        created_time: None,
     }
 }
 
@@ -212,6 +214,7 @@ fn needs_review_asset(slug: &str, author: &str) -> Asset {
             sort_order: 1,
         }),
         properties: Default::default(),
+        created_time: None,
     }
 }
 

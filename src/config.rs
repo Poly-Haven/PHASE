@@ -228,7 +228,23 @@ local_root = "C:\\PHASE"
 }
 
 /// Returns `%APPDATA%\phase`, creating it if missing.
+#[cfg(test)]
+static TEST_APP_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Point PHASE's own files (config, caches) somewhere else for the rest of this test
+/// process. The visual harness drives the whole UI, and a save it happens to trigger must
+/// never land on the installed copy's config.
+#[cfg(test)]
+pub fn use_app_dir_for_tests(dir: PathBuf) {
+    let _ = TEST_APP_DIR.set(dir);
+}
+
 pub fn app_dir() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_APP_DIR.get() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        return Ok(dir.clone());
+    }
     let base = dirs::config_dir().context("could not locate %APPDATA%")?;
     let dir = base.join("phase");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -246,6 +262,11 @@ pub fn app_dir() -> Result<PathBuf> {
 /// `AUTO_UPDATE_ENABLED`: a build from `cargo run` must not reach into the installation's
 /// state. The cost is logging the debug build in once, separately.
 pub fn config_path() -> Result<PathBuf> {
+    // The playground points every root somewhere else; saving that over the real config
+    // would send the next normal start to the playground's folders.
+    if crate::playground::dir().is_some() {
+        return Ok(app_dir()?.join("config.playground.toml"));
+    }
     let name = if cfg!(debug_assertions) {
         "config.debug.toml"
     } else {
@@ -258,9 +279,11 @@ pub fn log_path() -> Result<PathBuf> {
     Ok(app_dir()?.join("phase.log"))
 }
 
-/// Returns `%APPDATA%\phase\cache`, creating it if missing.
+/// Returns `%APPDATA%\phase\cache`, creating it if missing. The playground keeps its own,
+/// so its fixture cards never end up in the real Notion cache.
 pub fn cache_dir() -> Result<PathBuf> {
-    let dir = app_dir()?.join("cache");
+    let name = if crate::playground::dir().is_some() { "cache-playground" } else { "cache" };
+    let dir = app_dir()?.join(name);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }

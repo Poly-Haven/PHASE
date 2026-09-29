@@ -1930,6 +1930,7 @@ mod tests {
             url: String::new(),
             status: None,
             properties: Default::default(),
+            created_time: None,
         };
         assert_eq!(asset.vault(), None);
 
@@ -2308,6 +2309,7 @@ mod tests {
             url: String::new(),
             status: Some(status("approved", "Approved")),
             properties: Default::default(),
+            created_time: None,
         };
         let row = RowView::from_asset(
             crate::ui::AssetType::Hdris,

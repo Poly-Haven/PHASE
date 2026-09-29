@@ -397,6 +397,8 @@ fn verify_and_thumbnail(task: &VerifyTask, dirs: &DirCache) -> Result<Entry, Str
         blake3: dst_hash,
         thumb: Some(task.thumb_rel.clone()),
         camera: rendered.camera,
+        sorted_to: Vec::new(),
+        ignored: false,
     })
 }
 
@@ -607,19 +609,29 @@ impl CardRun {
     }
 }
 
-/// Work out, without touching the network more than a stat per file, what a card still
-/// needs. Files already ingested and untouched come back as `Done`.
 /// Work out what one file needs.
 ///
 /// One file at a time, rather than a whole card, so the scan can report as it goes: this is
 /// a `stat` of the destination, which over SMB is a network round trip, so a card's worth of
 /// them is the slow part of opening the ingest screen and the user should be able to watch
 /// it happen rather than guess.
-pub fn plan_for(file: &IngestFile, dest_dir: &Path, manifest: &Manifest) -> Plan {
+///
+/// A file that has since been sorted into an asset is looked for where sorting put it,
+/// under `prod_root`. The card is often still unformatted by then, and without this
+/// putting it back in would copy every sorted file back into the ingest folder.
+pub fn plan_for(file: &IngestFile, dest_dir: &Path, prod_root: &Path, manifest: &Manifest) -> Plan {
+    let stat = |path: &Path| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| (m.len(), FileTime::from_last_modification_time(&m).unix_seconds()))
+    };
     let dst = dest_dir.join(&file.rel_path);
-    let dst_meta = std::fs::metadata(&dst)
-        .ok()
-        .map(|m| (m.len(), FileTime::from_last_modification_time(&m).unix_seconds()));
+    let dst_meta = stat(&dst).or_else(|| {
+        manifest
+            .get(&file.rel_path)
+            .and_then(|entry| entry.sorted_to.first())
+            .and_then(|sorted| stat(&prod_root.join(sorted)))
+    });
     match manifest.freshness(file, dst_meta) {
         Freshness::Current => Plan::AlreadyDone,
         Freshness::Recheck => Plan::Recheck(
@@ -735,6 +747,8 @@ mod tests {
             blake3: "deadbeef".into(),
             thumb: None,
             camera: None,
+            sorted_to: Vec::new(),
+            ignored: false,
         }
     }
 
@@ -1228,7 +1242,7 @@ with {VERIFY_WORKERS} verify workers: {b_throughput:.2} files/s"
             },
         );
 
-        assert_eq!(plan_for(&file, dest, &manifest), Plan::AlreadyDone);
+        assert_eq!(plan_for(&file, dest, dest, &manifest), Plan::AlreadyDone);
         assert_eq!(Plan::AlreadyDone.initial_state(), FileState::Done);
     }
 
@@ -1236,7 +1250,7 @@ with {VERIFY_WORKERS} verify workers: {b_throughput:.2} files/s"
     fn a_file_with_no_destination_is_copied() {
         let temp = tempfile::tempdir().unwrap();
         let file = ingest_file("DCIM/A.NEF", 5, 100);
-        assert_eq!(plan_for(&file, temp.path(), &Manifest::default()), Plan::Copy);
+        assert_eq!(plan_for(&file, temp.path(), temp.path(), &Manifest::default()), Plan::Copy);
         assert_eq!(Plan::Copy.initial_state(), FileState::Pending);
     }
 
@@ -1248,7 +1262,7 @@ with {VERIFY_WORKERS} verify workers: {b_throughput:.2} files/s"
         std::fs::write(temp.path().join("DCIM/A.NEF.partial"), b"half").unwrap();
 
         let file = ingest_file("DCIM/A.NEF", 5, 100);
-        assert_eq!(plan_for(&file, temp.path(), &Manifest::default()), Plan::Incomplete);
+        assert_eq!(plan_for(&file, temp.path(), temp.path(), &Manifest::default()), Plan::Incomplete);
         assert_eq!(Plan::Incomplete.initial_state(), FileState::Incomplete);
     }
 
@@ -1267,10 +1281,37 @@ with {VERIFY_WORKERS} verify workers: {b_throughput:.2} files/s"
         manifest.insert(&file.rel_path, entry(5, dst_mtime));
 
         assert_eq!(
-            plan_for(&file, dest, &manifest),
+            plan_for(&file, dest, dest, &manifest),
             Plan::Recheck("deadbeef".into())
         );
         assert_eq!(Plan::Recheck(String::new()).initial_state(), FileState::Pending);
+    }
+
+    #[test]
+    fn a_file_already_sorted_into_an_asset_is_not_copied_off_the_card_again() {
+        let ingest = tempfile::tempdir().unwrap();
+        let prod = tempfile::tempdir().unwrap();
+        let sorted = prod.path().join("HDRIs/commando_kelder/raw/A.NEF");
+        std::fs::create_dir_all(sorted.parent().unwrap()).unwrap();
+        std::fs::write(&sorted, b"hello").unwrap();
+        let dst_mtime =
+            FileTime::from_last_modification_time(&std::fs::metadata(&sorted).unwrap()).unix_seconds();
+
+        let file = ingest_file("DCIM/A.NEF", 5, dst_mtime);
+        let mut manifest = Manifest::default();
+        manifest.insert(
+            &file.rel_path,
+            Entry {
+                sorted_to: vec!["HDRIs/commando_kelder/raw/A.NEF".into()],
+                ..entry(5, dst_mtime)
+            },
+        );
+        // Nothing left in the ingest folder: sorting moved it.
+        assert_eq!(plan_for(&file, ingest.path(), prod.path(), &manifest), Plan::AlreadyDone);
+
+        // Someone has since removed it from the asset too: then it genuinely needs copying.
+        std::fs::remove_file(&sorted).unwrap();
+        assert_eq!(plan_for(&file, ingest.path(), prod.path(), &manifest), Plan::Copy);
     }
 
     fn run_with(states: Vec<FileState>) -> CardRun {

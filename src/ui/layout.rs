@@ -110,6 +110,51 @@ pub const INGEST_BUTTON_PULSE_SECONDS: f32 = 1.8;
 /// Alpha the button's progress wash breathes between, either side of the 51 that
 /// `colors::colored_background` uses for a transfer washing its row.
 pub const INGEST_BUTTON_WASH_ALPHA: (u8, u8) = (34, 68);
-/// The back chevron is drawn larger than its label; the glyph sits well below cap height.
-pub const INGEST_BACK_CHEVRON_SIZE: f32 = 20.0;
+pub const INGEST_BACK_ICON_SIZE: f32 = 12.0;
 pub const INGEST_BACK_GAP: f32 = 5.0;
+
+// Sort screen.
+/// Share of the width the tree takes; the cards get the rest, less the noodle gutter.
+pub const SORT_TREE_SHARE: f32 = 0.56;
+/// Room between the columns for noodles to curve through.
+pub const SORT_GUTTER: f32 = 84.0;
+pub const SORT_COLUMN_PADDING: f32 = 8.0;
+pub const SORT_DAY_HEADER_HEIGHT: f32 = 30.0;
+pub const SORT_ROW_GAP: f32 = 4.0;
+pub const SORT_ROW_PADDING: f32 = 8.0;
+pub const SORT_ROW_TITLE_HEIGHT: f32 = 20.0;
+pub const SORT_ROW_ROUNDING: f32 = 4.0;
+/// Sets sit this far in from their session.
+pub const SORT_SET_INDENT: f32 = 22.0;
+/// One square per file in a collapsed row: small enough to show hundreds, big enough to
+/// hover.
+pub const SORT_SQUARE: f32 = 8.0;
+pub const SORT_SQUARE_GAP: f32 = 2.0;
+pub const SORT_THUMB_GAP: f32 = 6.0;
+/// Extra room between two thumbnails per doubling of the pause between them, so where a
+/// shoot stopped is visible before anyone hovers it.
+pub const SORT_PAUSE_SPACING: f32 = 5.0;
+pub const SORT_PAUSE_SPACING_MAX: f32 = 36.0;
+pub const SORT_THUMB_MAX: f32 = 64.0;
+pub const SORT_SOCKET_RADIUS: f32 = 6.0;
+/// How close a drag has to come to a socket for it to snap there.
+pub const SORT_SOCKET_SNAP: f32 = 18.0;
+pub const SORT_NOODLE_WIDTH: f32 = 2.0;
+/// A drag this close to a column's top or bottom edge scrolls it...
+pub const SORT_AUTOSCROLL_ZONE: f32 = 48.0;
+/// ...at up to this many points per second, faster the deeper in.
+pub const SORT_AUTOSCROLL_SPEED: f32 = 1200.0;
+pub const SORT_CARD_ROW_HEIGHT: f32 = 46.0;
+pub const SORT_CARD_TOOLBAR_HEIGHT: f32 = 34.0;
+/// A row brought into view lands this far below the top of its column.
+pub const SORT_REVEAL_MARGIN: f32 = 60.0;
+/// Below this the card column's filter box and its toggles take a line each.
+pub const SORT_CARD_TOOLBAR_WRAP_WIDTH: f32 = 470.0;
+pub const SORT_CHIP_HEIGHT: f32 = 15.0;
+pub const SORT_CHIP_PADDING_X: f32 = 5.0;
+pub const SORT_DETAIL_SIZE: f32 = 11.5;
+pub const SORT_TITLE_SIZE: f32 = 13.0;
+pub const SORT_DIALOG_WIDTH: f32 = 560.0;
+pub const SORT_DIALOG_SCROLL_HEIGHT: f32 = 340.0;
+/// What a sort dialog needs besides its list: title, text, notes, buttons and margins.
+pub const SORT_DIALOG_CHROME_HEIGHT: f32 = 230.0;

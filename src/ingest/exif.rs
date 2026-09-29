@@ -1,9 +1,11 @@
-//! A deliberately small TIFF/EXIF reader: camera make, model, and the orientation hint.
+//! A deliberately small TIFF/EXIF reader: camera make, model, and the orientation hint,
+//! plus — for sorting — the handful of capture settings in the Exif and GPS IFDs.
 //!
 //! The scan needs a camera name from a 64 KB header read without decoding anything, and
 //! the JPEG/TIFF thumbnail path needs the orientation tag (rawler already hands us the
-//! equivalent for RAW). Those three short tags in IFD0 are the entire job — no SubIFD
-//! traversal, no preview extraction, no pixel data.
+//! equivalent for RAW). Sorting additionally needs when a frame was taken, how it was
+//! exposed and where, which live one pointer away from IFD0. No preview extraction, no
+//! maker notes, no pixel data.
 //!
 //! Every offset here comes out of a file that may be corrupt or hostile, so nothing is
 //! trusted: offsets and lengths are bounds-checked before use, `count * size` is computed
@@ -298,6 +300,344 @@ fn read_string(
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+// ── Capture settings, for sorting ────────────────────────────────────────────────────────
+
+const TAG_EXIF_IFD: u16 = 0x8769;
+const TAG_GPS_IFD: u16 = 0x8825;
+const TAG_EXPOSURE_TIME: u16 = 0x829A;
+const TAG_F_NUMBER: u16 = 0x829D;
+const TAG_ISO: u16 = 0x8827;
+const TAG_DATE_TIME_ORIGINAL: u16 = 0x9003;
+const TAG_OFFSET_TIME_ORIGINAL: u16 = 0x9011;
+const TAG_SUBSEC_TIME_ORIGINAL: u16 = 0x9291;
+const TAG_EXPOSURE_BIAS: u16 = 0x9204;
+const TAG_BODY_SERIAL: u16 = 0xA431;
+const TAG_GPS_LATITUDE_REF: u16 = 0x0001;
+const TAG_GPS_LATITUDE: u16 = 0x0002;
+const TAG_GPS_LONGITUDE_REF: u16 = 0x0003;
+const TAG_GPS_LONGITUDE: u16 = 0x0004;
+const TAG_GPS_ALTITUDE_REF: u16 = 0x0005;
+const TAG_GPS_ALTITUDE: u16 = 0x0006;
+
+/// How much of a file is read up front when looking for capture settings. Measured on the
+/// four cameras of the first trip: the Exif IFD sat within 13 KB of the start in every
+/// file (Nikon 12.9 KB, Sony 4.6 KB, DJI about 1 KB). Anything further is fetched with one
+/// extra read at the offset it lives at, rather than reading more of every file.
+pub const SHOT_HEAD_BYTES: usize = 32 * 1024;
+
+/// Size of the follow-up read when a directory lies beyond the head. An IFD's entry table
+/// and the short values it points at sit together, so one window almost always covers both.
+const SHOT_WINDOW_BYTES: usize = 4096;
+
+/// A hostile file could chain pointers so that every lookup lands somewhere new. Beyond a
+/// handful of extra reads the metadata is not worth having.
+const MAX_EXTRA_READS: usize = 8;
+
+/// When, how and where a frame was taken — everything sorting groups and matches on.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Shot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub make: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// `YYYY:MM:DD HH:MM:SS`, the camera's own wall clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_time_original: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsec: Option<String>,
+    /// `+02:00`, when the camera records its zone at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<String>,
+    /// Seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_time: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f_number: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iso: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_bias: Option<f64>,
+    /// Signed decimal degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latitude: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longitude: Option<f64>,
+    /// Metres; negative below sea level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub altitude: Option<f64>,
+}
+
+/// Capture settings from a buffer holding (at least the start of) a file.
+#[cfg(test)]
+pub fn parse_shot(bytes: &[u8]) -> Shot {
+    let mut read_at = |offset: u64, len: usize| -> Option<Vec<u8>> {
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(len)?.min(bytes.len());
+        (start < end).then(|| bytes[start..end].to_vec())
+    };
+    parse_shot_from(&mut read_at)
+}
+
+/// Capture settings from a file, reading [`SHOT_HEAD_BYTES`] and then only the few small
+/// windows the directories point into.
+pub fn read_shot(path: &std::path::Path) -> std::io::Result<Shot> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let mut read_at = |offset: u64, len: usize| -> Option<Vec<u8>> {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buffer = Vec::with_capacity(len);
+        (&mut file).take(len as u64).read_to_end(&mut buffer).ok()?;
+        (!buffer.is_empty()).then_some(buffer)
+    };
+    Ok(parse_shot_from(&mut read_at))
+}
+
+/// Reads byte ranges on demand, keeping what it has already fetched.
+struct Source<'a> {
+    windows: Vec<(u64, Vec<u8>)>,
+    read_at: &'a mut dyn FnMut(u64, usize) -> Option<Vec<u8>>,
+    extra_reads: usize,
+}
+
+impl Source<'_> {
+    fn bytes(&mut self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let end = offset.checked_add(len as u64)?;
+        for (start, data) in &self.windows {
+            let data_end = start + data.len() as u64;
+            if offset >= *start && end <= data_end {
+                let from = (offset - start) as usize;
+                return Some(data[from..from + len].to_vec());
+            }
+        }
+        if self.extra_reads >= MAX_EXTRA_READS {
+            return None;
+        }
+        self.extra_reads += 1;
+        let data = (self.read_at)(offset, len.max(SHOT_WINDOW_BYTES))?;
+        if data.len() < len {
+            return None;
+        }
+        let slice = data[..len].to_vec();
+        self.windows.push((offset, data));
+        Some(slice)
+    }
+}
+
+/// One IFD entry, as found.
+struct RawEntry {
+    tag: u16,
+    kind: u16,
+    count: u32,
+    /// Absolute position of the 4-byte value field.
+    field_at: u64,
+    field: [u8; 4],
+}
+
+fn parse_shot_from(read_at: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>) -> Shot {
+    let Some(head) = read_at(0, SHOT_HEAD_BYTES) else {
+        return Shot::default();
+    };
+    // A bare TIFF, or JPEG's APP1 Exif segment with its own offset origin.
+    let base = if head.starts_with(b"II") || head.starts_with(b"MM") {
+        0
+    } else {
+        match jpeg_exif_offset(&head) {
+            Some(offset) => offset as u64,
+            None => return Shot::default(),
+        }
+    };
+    let mut source = Source {
+        windows: vec![(0, head)],
+        read_at,
+        extra_reads: 0,
+    };
+    shot_from_tiff(&mut source, base).unwrap_or_default()
+}
+
+fn shot_from_tiff(source: &mut Source, base: u64) -> Option<Shot> {
+    let header = source.bytes(base, 8)?;
+    let endian = match &header[..2] {
+        b"II" => Endian::Little,
+        b"MM" => Endian::Big,
+        _ => return None,
+    };
+    if endian.u16([header[2], header[3]]) != 42 {
+        return None;
+    }
+    let ifd0 = endian.u32([header[4], header[5], header[6], header[7]]) as u64;
+
+    let mut shot = Shot::default();
+    let mut exif_ifd = None;
+    let mut gps_ifd = None;
+    for entry in read_entries(source, base, ifd0, endian) {
+        match entry.tag {
+            TAG_MAKE => shot.make = read_ascii(source, base, endian, &entry),
+            TAG_MODEL => shot.model = read_ascii(source, base, endian, &entry),
+            TAG_EXIF_IFD => exif_ifd = Some(endian.u32(entry.field) as u64),
+            TAG_GPS_IFD => gps_ifd = Some(endian.u32(entry.field) as u64),
+            _ => {}
+        }
+    }
+    if let Some(offset) = exif_ifd.filter(|offset| *offset != ifd0) {
+        for entry in read_entries(source, base, offset, endian) {
+            match entry.tag {
+                TAG_EXPOSURE_TIME => shot.exposure_time = read_rational(source, base, endian, &entry, 0),
+                TAG_F_NUMBER => shot.f_number = read_rational(source, base, endian, &entry, 0),
+                TAG_EXPOSURE_BIAS => shot.exposure_bias = read_rational(source, base, endian, &entry, 0),
+                TAG_ISO => shot.iso = read_short_or_long(endian, &entry),
+                TAG_DATE_TIME_ORIGINAL => shot.date_time_original = read_ascii(source, base, endian, &entry),
+                TAG_OFFSET_TIME_ORIGINAL => shot.offset = read_ascii(source, base, endian, &entry),
+                TAG_SUBSEC_TIME_ORIGINAL => shot.subsec = read_ascii(source, base, endian, &entry),
+                TAG_BODY_SERIAL => shot.serial = read_ascii(source, base, endian, &entry),
+                _ => {}
+            }
+        }
+    }
+    if let Some(offset) = gps_ifd.filter(|offset| *offset != ifd0) {
+        let (mut lat_ref, mut lon_ref, mut alt_below) = (None, None, false);
+        let (mut lat, mut lon, mut alt) = (None, None, None);
+        for entry in read_entries(source, base, offset, endian) {
+            match entry.tag {
+                TAG_GPS_LATITUDE_REF => lat_ref = read_ascii(source, base, endian, &entry),
+                TAG_GPS_LONGITUDE_REF => lon_ref = read_ascii(source, base, endian, &entry),
+                TAG_GPS_LATITUDE => lat = read_degrees(source, base, endian, &entry),
+                TAG_GPS_LONGITUDE => lon = read_degrees(source, base, endian, &entry),
+                TAG_GPS_ALTITUDE => alt = read_rational(source, base, endian, &entry, 0),
+                // BYTE, inline: 1 means below sea level.
+                TAG_GPS_ALTITUDE_REF => alt_below = entry.field[0] == 1,
+                _ => {}
+            }
+        }
+        let signed = |value: Option<f64>, reference: Option<String>, negative: &str| {
+            value.map(|v| if reference.as_deref() == Some(negative) { -v } else { v })
+        };
+        let lat = signed(lat, lat_ref, "S");
+        let lon = signed(lon, lon_ref, "W");
+        // A receiver with no fix writes zeros, which is a real place in the Gulf of Guinea
+        // and nowhere anyone shot this.
+        if let (Some(lat), Some(lon)) = (lat, lon) {
+            let plausible = lat.abs() <= 90.0 && lon.abs() <= 180.0 && (lat.abs() > 1e-6 || lon.abs() > 1e-6);
+            if plausible {
+                shot.latitude = Some(lat);
+                shot.longitude = Some(lon);
+                shot.altitude = alt.map(|a| if alt_below { -a } else { a });
+            }
+        }
+    }
+    Some(shot)
+}
+
+fn read_entries(source: &mut Source, base: u64, offset: u64, endian: Endian) -> Vec<RawEntry> {
+    let Some(start) = base.checked_add(offset) else {
+        return Vec::new();
+    };
+    let Some(count_bytes) = source.bytes(start, 2) else {
+        return Vec::new();
+    };
+    let entries = endian.u16([count_bytes[0], count_bytes[1]]);
+    if entries == 0 || entries > MAX_ENTRIES {
+        return Vec::new();
+    }
+    let Some(table) = source.bytes(start + 2, 12 * entries as usize) else {
+        return Vec::new();
+    };
+    table
+        .chunks_exact(12)
+        .enumerate()
+        .map(|(index, entry)| RawEntry {
+            tag: endian.u16([entry[0], entry[1]]),
+            kind: endian.u16([entry[2], entry[3]]),
+            count: endian.u32([entry[4], entry[5], entry[6], entry[7]]),
+            field_at: start + 2 + 12 * index as u64 + 8,
+            field: [entry[8], entry[9], entry[10], entry[11]],
+        })
+        .collect()
+}
+
+/// Size in bytes of one value of a TIFF field type we read.
+fn type_size(kind: u16) -> Option<u64> {
+    match kind {
+        1 | 2 | 7 => Some(1),
+        3 => Some(2),
+        4 | 9 | 13 => Some(4),
+        5 | 10 => Some(8),
+        _ => None,
+    }
+}
+
+/// The bytes of an entry's value, inline or at its offset.
+fn value_bytes(source: &mut Source, base: u64, endian: Endian, entry: &RawEntry) -> Option<Vec<u8>> {
+    let len = type_size(entry.kind)?.checked_mul(entry.count as u64)?;
+    if len == 0 || len > MAX_STRING_BYTES.max(64) {
+        return None;
+    }
+    if len <= 4 {
+        return source.bytes(entry.field_at, len as usize);
+    }
+    let offset = base.checked_add(endian.u32(entry.field) as u64)?;
+    source.bytes(offset, len as usize)
+}
+
+fn read_ascii(source: &mut Source, base: u64, endian: Endian, entry: &RawEntry) -> Option<String> {
+    if entry.kind != 2 || entry.count as u64 > MAX_STRING_BYTES {
+        return None;
+    }
+    let bytes = value_bytes(source, base, endian, entry)?;
+    let text: String = bytes
+        .iter()
+        .copied()
+        .take_while(|byte| *byte != 0)
+        .filter(|byte| byte.is_ascii())
+        .map(char::from)
+        .collect();
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// The `index`th RATIONAL/SRATIONAL of an entry, as a float.
+fn read_rational(source: &mut Source, base: u64, endian: Endian, entry: &RawEntry, index: usize) -> Option<f64> {
+    if !matches!(entry.kind, 5 | 10) || (entry.count as usize) <= index {
+        return None;
+    }
+    let bytes = value_bytes(source, base, endian, entry)?;
+    let at = index * 8;
+    let pair = bytes.get(at..at + 8)?;
+    let (num, den) = if entry.kind == 5 {
+        (
+            endian.u32([pair[0], pair[1], pair[2], pair[3]]) as f64,
+            endian.u32([pair[4], pair[5], pair[6], pair[7]]) as f64,
+        )
+    } else {
+        (
+            endian.u32([pair[0], pair[1], pair[2], pair[3]]) as i32 as f64,
+            endian.u32([pair[4], pair[5], pair[6], pair[7]]) as i32 as f64,
+        )
+    };
+    (den != 0.0).then(|| num / den).filter(|value| value.is_finite())
+}
+
+/// Degrees, minutes and seconds (three RATIONALs) as decimal degrees.
+fn read_degrees(source: &mut Source, base: u64, endian: Endian, entry: &RawEntry) -> Option<f64> {
+    if entry.count < 3 {
+        return None;
+    }
+    let degrees = read_rational(source, base, endian, entry, 0)?;
+    let minutes = read_rational(source, base, endian, entry, 1).unwrap_or(0.0);
+    let seconds = read_rational(source, base, endian, entry, 2).unwrap_or(0.0);
+    Some(degrees + minutes / 60.0 + seconds / 3600.0)
+}
+
+fn read_short_or_long(endian: Endian, entry: &RawEntry) -> Option<u32> {
+    match entry.kind {
+        3 => Some(endian.u16([entry.field[0], entry.field[1]]) as u32),
+        4 => Some(endian.u32(entry.field)),
+        _ => None,
+    }
+    .filter(|value| *value > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +768,171 @@ mod tests {
         // A JPEG whose segment length runs off the end must not loop forever.
         let truncated = vec![0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xFF];
         assert!(parse(&truncated).is_empty());
+    }
+
+    /// A little-endian TIFF laid out the way cameras write one: IFD0 pointing at an Exif
+    /// IFD and a GPS IFD, each followed by the values that do not fit inline.
+    struct TiffBuilder {
+        big_endian: bool,
+        exif_at: u32,
+    }
+
+    impl TiffBuilder {
+        fn build(&self) -> Vec<u8> {
+            let w16 = |v: u16| if self.big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+            let w32 = |v: u32| if self.big_endian { v.to_be_bytes() } else { v.to_le_bytes() };
+            let entry = |out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, field: [u8; 4]| {
+                out.extend_from_slice(&w16(tag));
+                out.extend_from_slice(&w16(kind));
+                out.extend_from_slice(&w32(count));
+                out.extend_from_slice(&field);
+            };
+            let rational = |out: &mut Vec<u8>, num: u32, den: u32| {
+                out.extend_from_slice(&w32(num));
+                out.extend_from_slice(&w32(den));
+            };
+            let gps_at: u32 = 200;
+            let mut out = Vec::new();
+            out.extend_from_slice(if self.big_endian { b"MM" } else { b"II" });
+            out.extend_from_slice(&w16(42));
+            out.extend_from_slice(&w32(8));
+            // IFD0: Model, ExifIFD, GPS.
+            out.extend_from_slice(&w16(3));
+            entry(&mut out, TAG_MODEL, 2, 4, *b"Z 7\0");
+            entry(&mut out, TAG_EXIF_IFD, 4, 1, w32(self.exif_at));
+            entry(&mut out, TAG_GPS_IFD, 4, 1, w32(gps_at));
+            out.extend_from_slice(&w32(0));
+
+            // GPS IFD at 200: lat/lon refs inline, degrees at 300.
+            out.resize(gps_at as usize, 0);
+            out.extend_from_slice(&w16(4));
+            entry(&mut out, TAG_GPS_LATITUDE_REF, 2, 2, *b"S\0\0\0");
+            entry(&mut out, TAG_GPS_LATITUDE, 5, 3, w32(300));
+            entry(&mut out, TAG_GPS_LONGITUDE_REF, 2, 2, *b"E\0\0\0");
+            entry(&mut out, TAG_GPS_LONGITUDE, 5, 3, w32(324));
+            out.extend_from_slice(&w32(0));
+            out.resize(300, 0);
+            // 32° 21' 5.62" S, 18° 59' 18.47" E
+            rational(&mut out, 32, 1);
+            rational(&mut out, 21, 1);
+            rational(&mut out, 562, 100);
+            rational(&mut out, 18, 1);
+            rational(&mut out, 59, 1);
+            rational(&mut out, 1847, 100);
+
+            // Exif IFD, wherever the test put it.
+            out.resize(self.exif_at as usize, 0);
+            let values_at = self.exif_at + 2 + 12 * 6 + 4;
+            out.extend_from_slice(&w16(6));
+            entry(&mut out, TAG_EXPOSURE_TIME, 5, 1, w32(values_at));
+            entry(&mut out, TAG_F_NUMBER, 5, 1, w32(values_at + 8));
+            entry(&mut out, TAG_EXPOSURE_BIAS, 10, 1, w32(values_at + 16));
+            let mut iso = [0u8; 4];
+            iso[..2].copy_from_slice(&w16(64));
+            entry(&mut out, TAG_ISO, 3, 1, iso);
+            entry(&mut out, TAG_DATE_TIME_ORIGINAL, 2, 20, w32(values_at + 24));
+            entry(&mut out, TAG_SUBSEC_TIME_ORIGINAL, 2, 3, *b"85\0\0");
+            out.extend_from_slice(&w32(0));
+            rational(&mut out, 1, 8000);
+            rational(&mut out, 28, 10);
+            // -2/3 EV as an SRATIONAL.
+            out.extend_from_slice(&w32((-2i32) as u32));
+            out.extend_from_slice(&w32(3));
+            out.extend_from_slice(b"2026:09:09 06:37:10\0");
+            out
+        }
+    }
+
+    fn assert_nikon_like(shot: &Shot) {
+        assert_eq!(shot.model.as_deref(), Some("Z 7"));
+        assert_eq!(shot.exposure_time, Some(1.0 / 8000.0));
+        assert_eq!(shot.f_number, Some(2.8));
+        assert!((shot.exposure_bias.unwrap() + 2.0 / 3.0).abs() < 1e-9);
+        assert_eq!(shot.iso, Some(64));
+        assert_eq!(shot.date_time_original.as_deref(), Some("2026:09:09 06:37:10"));
+        assert_eq!(shot.subsec.as_deref(), Some("85"));
+        assert!((shot.latitude.unwrap() + (32.0 + 21.0 / 60.0 + 5.62 / 3600.0)).abs() < 1e-9);
+        assert!((shot.longitude.unwrap() - (18.0 + 59.0 / 60.0 + 18.47 / 3600.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reads_capture_settings_from_the_exif_and_gps_directories() {
+        let little = TiffBuilder { big_endian: false, exif_at: 600 }.build();
+        assert_nikon_like(&parse_shot(&little));
+        let big = TiffBuilder { big_endian: true, exif_at: 600 }.build();
+        assert_nikon_like(&parse_shot(&big));
+    }
+
+    #[test]
+    fn an_exif_directory_past_the_head_is_fetched_rather_than_missed() {
+        // Written 100 KB in, the way a Nikon puts its GPS directory: beyond the head read,
+        // so it takes a second, targeted read.
+        let bytes = TiffBuilder { big_endian: false, exif_at: 100 * 1024 }.build();
+        let reads = std::cell::Cell::new(0);
+        let mut read_at = |offset: u64, len: usize| -> Option<Vec<u8>> {
+            reads.set(reads.get() + 1);
+            let start = offset as usize;
+            let end = (start + len).min(bytes.len());
+            (start < end).then(|| bytes[start..end].to_vec())
+        };
+        let shot = parse_shot_from(&mut read_at);
+        assert_nikon_like(&shot);
+        assert_eq!(reads.get(), 2, "one head read plus one window");
+    }
+
+    #[test]
+    fn a_receiver_without_a_fix_is_no_position_at_all() {
+        let mut bytes = TiffBuilder { big_endian: false, exif_at: 600 }.build();
+        // Zero both coordinates' degree numerators and their minutes and seconds.
+        for byte in &mut bytes[300..348] {
+            *byte = 0;
+        }
+        // Denominators of zero would be skipped too; give them 1 so only the zero fix is
+        // being tested.
+        for pair in 0..6 {
+            bytes[300 + pair * 8 + 4] = 1;
+        }
+        let shot = parse_shot(&bytes);
+        assert_eq!(shot.latitude, None);
+        assert_eq!(shot.longitude, None);
+        assert_eq!(shot.iso, Some(64), "the rest of the shot is still read");
+    }
+
+    #[test]
+    fn capture_settings_are_found_inside_a_jpeg() {
+        let inner = TiffBuilder { big_endian: false, exif_at: 600 }.build();
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&((inner.len() + 8) as u16).to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&inner);
+        assert_nikon_like(&parse_shot(&jpeg));
+    }
+
+    #[test]
+    fn malformed_capture_settings_never_panic() {
+        let full = TiffBuilder { big_endian: false, exif_at: 600 }.build();
+        for len in 0..full.len() {
+            let _ = parse_shot(&full[..len]);
+        }
+        // Every byte flipped in turn: pointers into nowhere, absurd counts, bad types.
+        for index in 0..full.len() {
+            let mut damaged = full.clone();
+            damaged[index] ^= 0xFF;
+            let _ = parse_shot(&damaged);
+        }
+        assert_eq!(parse_shot(b""), Shot::default());
+        assert_eq!(parse_shot(&[0u8; 64]), Shot::default());
+    }
+
+    #[test]
+    fn an_exif_pointer_back_at_ifd0_is_not_followed() {
+        let mut bytes = TiffBuilder { big_endian: false, exif_at: 600 }.build();
+        // IFD0's second entry is the Exif pointer; aim it at IFD0 itself.
+        let field = 8 + 2 + 12 + 8;
+        bytes[field..field + 4].copy_from_slice(&8u32.to_le_bytes());
+        let shot = parse_shot(&bytes);
+        assert_eq!(shot.model.as_deref(), Some("Z 7"));
+        assert_eq!(shot.exposure_time, None);
     }
 }

@@ -37,6 +37,19 @@ pub struct Entry {
     pub thumb: Option<String>,
     #[serde(default)]
     pub camera: Option<String>,
+    /// Where sorting moved the file, relative to the Prod root with forward slashes. The
+    /// first is where the original went; any others are verified copies made because the
+    /// same frames belong to more than one asset. Empty until sorted.
+    ///
+    /// Kept rather than dropping the entry, because the card is often still unformatted
+    /// when its files are sorted: without it, putting the card back in would copy every
+    /// file back into the ingest folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorted_to: Vec<String>,
+    /// Set aside while sorting (test shots, video thumbnails): left where it is, and no
+    /// longer counted as waiting to be sorted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignored: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,6 +213,8 @@ mod tests {
             blake3: "abc123".into(),
             thumb: Some("thumbs/DCIM/100/IMG_1.NEF.jpg".into()),
             camera: Some("Nikon Z 7".into()),
+            sorted_to: Vec::new(),
+            ignored: false,
         }
     }
 

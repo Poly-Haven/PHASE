@@ -3,20 +3,20 @@
 PHASE is a **Windows desktop app** (Rust + `egui`/`eframe` 0.27) for the Poly Haven team to move
 **HDRI/Texture asset folders** between the Local working drive, the production NAS, and an archive
 drive, while keeping each asset's workflow status in sync with the Notion-backed admin backend.
-It also ingests photos off camera memory cards onto the NAS (see **Card ingest**).
+It also ingests photos off camera memory cards onto the NAS (see **Card ingest**) and sorts them into their To-do assets (see **Sorting ingests**).
 
 Licensed **GPL-3.0-or-later** (see `LICENSE`); `NOTICE` records the LGPL-2.1 `rawler` dependency.
 
 ## Build / run / test
 - `cargo build` → `target\debug\phase.exe`; `cargo build --release` → `target\release\phase.exe`.
-- `cargo test` (~270 tests, fast). `cargo clippy` has ~9 **pre-existing** warnings (auth/notion/mod) — don't treat as new.
+- `cargo test` (~400 tests, fast; the heavier ignored ones are listed under **Playground and headless UI tests**). `cargo clippy` has ~9 **pre-existing** warnings (auth/notion/mod) — don't treat as new.
 - `[profile.release]` deliberately does **not** set `panic = "abort"`: card ingest wraps every RAW
   decode in `catch_unwind` because `rawler` panics on some malformed files, and detecting those
   without taking PHASE down with them is the entire point of decoding them.
 - Toolchain: **Rust MSVC** (Windows-only; `build.rs` sets the icon via `winres`, `main.rs` uses the windows subsystem).
 - **Gotcha:** if the app is running it holds a lock on `target\debug\phase.exe`, so `cargo build` fails at link with `Access is denied (os error 5)`. Stop the process first (`Stop-Process -Name phase -Force`); compilation already succeeded if you see this.
 - Debug builds hit the backend at `http://localhost:3001/`; release builds hit `https://admin.polyhaven.com/` (`auth::phase_api_base_url`).
-- Runtime data in `%APPDATA%\phase\`: `config.toml` (+`.bak`), `phase.log`, `cache\thumbnails\`.
+- Runtime data in `%APPDATA%\phase\`: `config.toml` (+`.bak`), `phase.log`, `cache\thumbnails\`, `sort_session.json`.
   **Debug builds read and write `config.debug.toml` instead**, so a `cargo run` instance never
   shares the installed copy's Auth0 tokens — Auth0 rotates the refresh token on use, so sharing
   one file makes whichever instance refreshes second present a spent token, take a 403, and pop
@@ -30,6 +30,8 @@ Licensed **GPL-3.0-or-later** (see `LICENSE`); `NOTICE` records the LGPL-2.1 `ra
 - `src/ingest/` — memory-card ingest: `scan` (walk + classify + pair), `exif` (Make/Model/orientation),
   `thumb` (RAW decode → 64px JPEG), `job` (two-stage worker pools), `manifest`, `log` (card summary).
   UI lives in `src/ui/ingest.rs`.
+- `src/sort/` — sorting ingests into assets: `shots` (EXIF cache), `group` (bodies → sessions → sets → brackets), `matcher` (evidence scoring and proposals), `session` (connections, overrides, undo), `slug`, `solar`, `job` (the moves), `eval` (tests against a real trip). UI lives in `src/ui/sort.rs`.
+- `src/playground.rs` — `--playground <dir>`: every root, the config, the cache and Notion itself redirected into a sandbox folder.
 - `src/{auth,notion,polyhaven,config,cache,slug,updater,removable_media,taskbar}.rs` — Auth0 login, admin API,
   public-API published-slug cache, config, JSON cache, slug parse/validate, self-update, card detection,
   Windows taskbar progress.
@@ -158,6 +160,18 @@ trusts, one bad file never aborts a run, nothing is dropped without being counte
   eject and Windows' own "Safely Remove" fails on them too; that is reported as a note, not a fault,
   because the data is already verified.
 
+## Sorting ingests (`src/sort/`, `src/ui/sort.rs`)
+
+Moves ingested files from `{ingest_root}\{card}\` into `{prod_root}\{HDRIs|Textures}\{slug}\raw\` for the To-do card each dataset belongs to, flat (sub-folders are the processor's job). The header's **SORT INGESTS · N** shows while any manifest entry is neither `sorted_to` nor `ignored`; `start_sort_count` counts on startup, when an ingest settles and after a sort, and never polls (`P:` is SMB).
+
+- **Shot metadata**: `ingest::exif::read_shot` takes DateTimeOriginal, SubSec, Offset, exposure, body serial and GPS from each header (a 32 KB read, with extra window reads only when an IFD pointer lands further in). `sort::shots` caches it per card in `.phase-shots.json`, a sidecar so the ingest manifest keeps a single writer.
+- **Grouping is camera-agnostic** (`sort::group`): nothing assumes a bracket size or order. Body = model + serial (a drone whose DNGs and JPGs carry different serials is merged when they interleave; serial-less bodies merge across cards when the numbering carries on). Session = a 20 min gap. A bracket ends when an exposure recurs or on a pause far longer than its own cadence. A set is a run of one exposure configuration, so sun shots, colour charts and test shots come out as sets of their own, which is what automatic `pano`/`sun_shot`/`spare` sub-folders can later build on. Pauses inside a set never split it (measured: they overlap the pauses between assets too much); those over 60 s are only marked as cut points. Bracketed vs fixed exposure is judged on the middle half, so exposure tests at the start cannot flip it.
+- **Everything a person does is keyed by file** (`FileId { card, rel }`): cuts, joins, clock corrections, set-asides, dismissals and connections live in `SortSession`, saved to `sort_session.json` (`sort_session.playground.json` in the playground) with snapshot undo/redo. A node is known by its first file, so each connection also carries its node's last file, stamped on every save: after a sort is interrupted part way through a node, `reconcile` follows that to the files left behind. A set merged into another loses its own connection on purpose.
+- **Matching** (`sort::matcher`) sums evidence terms, each with a reason the UI shows: camera kind (a hard mask, except sun-shot candidates for aerial cards), Notion `created_time` (the strongest signal; phadmin's `pageToAsset` sends it), GPS, time-of-day words against solar elevation, same-camera order and evening-batch chains. `Date & Time Captured` is never used: it is filled in during processing, after sorting. A pair is proposed only at a score of 5 with a 2.5 margin both ways. Proposals are applied as `Auto` when the screen loads and offered in a dialog after each change a person makes. An unticked suggestion is declined for good (`dismissed`, `declined_splits`); "Not now" only snoozes, until PHASE restarts, and a snoozed one is not quietly auto-applied by the next load either. `sort::eval` replays a real trip against the team's own pre-sort; the bar is zero wrong auto-connections.
+- **Names**: a card is always shown, and sorted, under a valid slug (`sort::slug::suggested_slug`: `slug::fix`, repeated `_` collapsed, a trailing `drone` becomes `aerial`). Uniqueness is checked across HDRIs, Textures and Models, against both titles and other To-do cards' pending fixes. A typed name is renamed in Notion at once; an untouched fix only when that card is sorted.
+- **The job** (`sort::job::run`) renames Notion titles first and skips a card whose rename fails, rather than make a folder Notion disagrees with. Then, per file: verified copies to any extra cards, a line in the card's `phase_sort_log.txt`, then `fs::rename` into the first card's `raw`. On the SMB share that rename happens on the server: instant, no NIC traffic, mtime kept (os error 17, roots on different volumes, falls back to copy, verify, delete). A clashing name gets its DCIM folder appended (`DJI_0006_102MEDIA.DNG`), and an identical file already there counts as done. Manifest writes are batched as ingest's are.
+  - **A move the manifest never heard about must still reach it.** The log line names the destination and every copy, and `recover_from_log` (when the screen loads) writes such moves back into the manifest, not just into memory: the manifest is what stops the next ingest of that card copying the files off it again (`ingest::job::plan_for` honours `sorted_to[0]`). Thumbnails of sorted files are deleted only after the manifests are saved.
+
 ## Supporting subsystems
 - **Validation** runs on a worker pool over visible assets, debounced after watcher events; results keyed by `RowKey` in `validation_results`. Checks: `root_entries` (expected `raw/staging/work`), `local_freshness` (local newer than prod when needs-review), `needs_review` (required staging files present for review statuses).
 - **File watcher** is activity-aware: real-time `notify` watching when the window is active, polling (≈30s→idle) when not.
@@ -168,6 +182,11 @@ trusts, one bad file never aborts a run, nothing is dropped without being counte
 - **Auth**: Auth0 PKCE browser login, callback `127.0.0.1:45873`, **started by a click** in the prompt and never on its own — it opens on any auth failure, transient ones included, and a browser appearing unbidden in front of the user is worse than one click; tokens stored (unencrypted) in `config_path()` (`config.debug.toml` for debug builds), auto-refreshed (`auth::ensure_access_token`, 60s buffer). The refresh token **rotates on every use**, so two instances sharing one config file log each other out.
 - **API**: `GET api/phase/assets?type=`, `PATCH api/phase/assets/{page_id}/status`, `…/title`. HTTP via `reqwest::blocking`.
 
+## Playground and headless UI tests
+- **Playground** (`--playground <dir>`, e.g. `E:\tmp\PHASE_playground`): roots point inside the folder, Notion cards come from `<dir>\notion\{hdris,textures,models}.json` and every Notion write (renames, statuses) goes there instead of the API, the config is `config.playground.toml` and the cache `cache-playground`, card detection is off, and a red PLAYGROUND chip shows. Build and prove anything that moves files or writes to Notion here before Prod. `seed_playground_fixtures` writes the fixtures from the Notion cache, plus a Models clash, a pending-fix clash and a pre-filled `raw`.
+- **Headless UI** (`ui/visual.rs`, tests only): `Harness` runs the real `pump`/`draw` against synthetic mouse and keyboard events, tessellates with egui and rasterises in software (top-left fill rule, bilinear, premultiplied, like the GPU) to PNG, and records on-screen geometry (`SortScreen::geometry`) so steps can aim at real buttons, sockets and rows. It never touches the screen, so it runs while the machine is in use; its config, caches and Notion writes are kept in its output folder (`config::use_app_dir_for_tests`, `playground::use_dir` over a copy of the fixtures). `sort_screen_walkthrough` (`PHASE_VISUAL_SANDBOX`, `PHASE_VISUAL_OUT`) walks the whole sort screen; look at every PNG it writes for spacing, alignment, contrast and clipping, at the minimum window size too.
+- **Playground runs** (`ui/playground_run.rs`, `PHASE_PLAYGROUND_SORT`): `playground_sort_end_to_end` sorts real files (a move, a copy to two cards, a name clash, a pre-filled `raw`, a Notion rename, a restart); `playground_sort_survives_being_killed` kills a child process mid-sort with `TerminateProcess` and finishes after a restart. They refuse any path without "playground" in it or on a share, back the playground up on first use and restore it before each run; `playground_reset` restores it alone. Run with `--test-threads 1`.
+
 ## Conventions
 - Commits: `feat:` / `fix:` / etc. prefix.
 - Releases are built and published **locally** (no CI — a workflow run took ~10 min for a <1 min job). Bump `version` in `Cargo.toml` (the tag derives from it), commit, push the branch, then `pwsh scripts/release.ps1 -Publish -NotesFile <file>` — it tests, builds, packages `dist\phase-v*-x86_64-pc-windows-msvc.zip`, creates the lightweight `v*` tag, pushes it, and creates the GitHub Release with the zip + bare `phase.exe` attached. Commit/tag/push only when asked.
@@ -175,4 +194,5 @@ trusts, one bad file never aborts a run, nothing is dropped without being counte
   - Don't rename the zip: the in-app `updater` (`self_update`) finds its download by matching the `x86_64-pc-windows-msvc` target in the asset name, and extracts `phase.exe` from the archive root.
 - **`Cargo.lock` is gitignored** (so is `/target` and `/docs/superpowers/`) — version bumps touch only `Cargo.toml`.
 - **Icons are SVG only.** Text/Unicode characters as icons are forbidden. New icons come from `C:\Git\bootstrap-icons\`, copied into `src/assets/` before use; if nothing there fits, ask the user to approve another source.
+  - An icon drawn at about 16 points or less goes through `SmallIcon` / `small_icon`, which rasterises it at its on-screen pixel size. `load_svg_texture` renders at 4x and egui has no mipmaps, so the GPU's bilinear shrink drops thin strokes and a small icon comes out as a few dots.
 - Match surrounding style; new background work should follow the thread→channel→`pump()` pattern, and new per-asset settings go in `config.rs` + the Settings dialog (`dialogs::settings`).

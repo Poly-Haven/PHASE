@@ -26,6 +26,10 @@ pub fn draw(state: &mut AppState, ui: &mut egui::Ui) {
         draw_ingest_bar(state, ui);
         return;
     }
+    if state.screen == Screen::Sort {
+        draw_sort_bar(state, ui);
+        return;
+    }
     ui.horizontal(|ui| {
         ui.add_space(layout::TOP_BAR_EDGE_PADDING);
 
@@ -190,6 +194,16 @@ pub fn draw(state: &mut AppState, ui: &mut egui::Ui) {
                     state.screen = Screen::Ingest;
                 }
             }
+            if let Some(waiting) = state.sort.unsorted.filter(|n| *n > 0) {
+                ui.add_space(layout::TOP_BAR_ACTION_GAP);
+                let label = format!("SORT INGESTS · {}", super::sort::fmt_thousands(waiting));
+                let open = pill_button(ui, &label, super::colors::SORT, true)
+                    .on_hover_text("Sort ingested photos into their To-do assets");
+                state.sort.geometry.buttons.insert("sort_ingests", open.rect);
+                if open.clicked() {
+                    state.open_sort();
+                }
+            }
         });
     });
 }
@@ -271,25 +285,205 @@ fn ingest_button(ui: &mut egui::Ui, cards: usize, progress: Option<f32>) -> egui
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// "‹ Back", with the chevron drawn at its own larger size — the glyph is drawn well
-/// below the cap height of the text beside it, so matching their font sizes makes it look
-/// like a stray tick rather than an arrow.
-fn back_button(ui: &mut egui::Ui) -> egui::Response {
-    let chevron_font = egui::FontId::proportional(layout::INGEST_BACK_CHEVRON_SIZE);
-    let text_font = egui::FontId::proportional(layout::INGEST_BUTTON_TEXT_SIZE);
-    let measure = |text: &str, font: &egui::FontId| {
-        ui.fonts(|fonts| {
-            fonts
-                .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
-                .rect
-                .width()
-        })
-    };
-    let chevron_width = measure("‹", &chevron_font);
-    let text_width = measure("Back", &text_font);
+/// A pill-shaped header button in one colour, like the ingest button without its progress.
+fn pill_button(ui: &mut egui::Ui, label: &str, tint: egui::Color32, enabled: bool) -> egui::Response {
+    let font = egui::FontId::proportional(layout::INGEST_BUTTON_TEXT_SIZE);
+    let text_width = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(label.to_string(), font.clone(), egui::Color32::WHITE)
+            .rect
+            .width()
+    });
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(
-            chevron_width + layout::INGEST_BACK_GAP + text_width,
+            text_width + layout::INGEST_BUTTON_PADDING_X * 2.0,
+            layout::STATUS_PILL_HEIGHT + 4.0,
+        ),
+        sense,
+    );
+    if ui.is_rect_visible(rect) {
+        let color = if !enabled {
+            super::colors::TEXT_DISABLED
+        } else if response.hovered() {
+            super::colors::HOVER
+        } else {
+            tint
+        };
+        ui.painter()
+            .rect_stroke(rect, rect.height() / 2.0, egui::Stroke::new(1.0, color));
+        ui.painter()
+            .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, color);
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// An icon-and-label button for the sort bar's undo and redo.
+fn bar_text_button(ui: &mut egui::Ui, icon: super::SmallIcon, label: &str, enabled: bool, hint: &str) -> (bool, egui::Rect) {
+    let font = egui::FontId::proportional(layout::INGEST_BUTTON_TEXT_SIZE + 1.0);
+    let width = ui.fonts(|f| f.layout_no_wrap(label.into(), font.clone(), egui::Color32::WHITE).rect.width());
+    let icon_size = layout::TOP_BAR_ICON_SIZE - 2.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(icon_size + 5.0 + width + 8.0, ui.spacing().interact_size.y),
+        if enabled { egui::Sense::click() } else { egui::Sense::hover() },
+    );
+    let color = if !enabled {
+        super::colors::TEXT_DISABLED
+    } else if response.hovered() {
+        super::colors::HOVER
+    } else {
+        super::colors::TEXT_PRIMARY
+    };
+    let icon_rect = super::small_icon(
+        ui.painter(),
+        icon,
+        egui::pos2(rect.left() + 4.0 + icon_size / 2.0, rect.center().y),
+        icon_size,
+        color,
+    );
+    ui.painter().text(
+        egui::pos2(icon_rect.right() + 5.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        color,
+    );
+    let rect = response.rect;
+    let response = response.on_hover_text(hint);
+    let clicked = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    } else {
+        false
+    };
+    (clicked, rect)
+}
+
+/// The sort screen's header: back, undo and redo on the left; progress in the middle; the
+/// button that actually moves files on the right, where it is the last thing reached for.
+fn draw_sort_bar(state: &mut AppState, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.add_space(layout::TOP_BAR_EDGE_PADDING);
+        let back = back_button(ui);
+        state.sort.geometry.buttons.insert("back", back.rect);
+        if back.clicked() {
+            super::sort::back(state);
+        }
+        ui.add_space(layout::TOP_BAR_ACTION_GAP * 2.0);
+        let ready = matches!(state.sort.load, super::sort::Load::Ready) && state.sort.job.is_none();
+        let (undo, rect) = bar_text_button(ui, super::SmallIcon::Undo, "Undo", ready && state.sort.history.can_undo(), "Undo (Ctrl+Z)");
+        state.sort.geometry.buttons.insert("undo", rect);
+        if undo {
+            state.sort.undo();
+        }
+        let (redo, rect) = bar_text_button(ui, super::SmallIcon::Redo, "Redo", ready && state.sort.history.can_redo(), "Redo (Ctrl+Shift+Z)");
+        state.sort.geometry.buttons.insert("redo", rect);
+        if redo {
+            state.sort.redo();
+        }
+        ui.add_space(layout::TOP_BAR_ACTION_GAP * 2.0);
+        if let Some(job) = &state.sort.job {
+            let stopping = job.stopping();
+            let status = if stopping {
+                "Stopping after this file...".to_string()
+            } else {
+                format!("Sorting... {} / {}", job.done, job.total)
+            };
+            ui.label(egui::RichText::new(status).color(super::colors::TEXT_DISABLED));
+            let (stop, rect) = bar_text_button(
+                ui,
+                super::SmallIcon::X,
+                "Stop",
+                !stopping,
+                "Stop after the file in hand. What is sorted stays sorted; the rest stays in the ingest folder.",
+            );
+            state.sort.geometry.buttons.insert("stop", rect);
+            if stop {
+                super::sort::cancel_job(state);
+            }
+        } else if let Some(result) = &state.sort.result {
+            ui.label(egui::RichText::new(result).color(super::colors::TEXT_DISABLED));
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (count, cards) = state.sort.pending();
+            let label = if cards == 0 {
+                "SORT FILES".to_string()
+            } else {
+                format!("SORT {} INTO {}", super::sort::fmt_thousands(count), if cards == 1 { "1 ASSET".to_string() } else { format!("{cards} ASSETS") })
+            };
+            let enabled = ready && (cards > 0 || !state.sort.session.ignored.is_empty());
+            let sort = pill_button(ui, &label, super::colors::INGEST, enabled)
+                .on_hover_text("Move the connected files into their assets' raw folders");
+            state.sort.geometry.buttons.insert("sort_files", sort.rect);
+            if sort.clicked() {
+                super::sort::request_sort(state);
+            }
+            ui.add_space(layout::TOP_BAR_ACTION_GAP);
+
+            let gear_tex = super::gear_texture(ui.ctx());
+            let gear_resp = ui.add(
+                egui::Image::new(egui::load::SizedTexture::new(
+                    gear_tex.id(),
+                    egui::vec2(layout::TOP_BAR_ICON_SIZE, layout::TOP_BAR_ICON_SIZE),
+                ))
+                .tint(super::colors::TEXT_PRIMARY)
+                .sense(egui::Sense::click()),
+            );
+            if gear_resp
+                .on_hover_text("Settings")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                state.open_settings();
+            }
+            ui.add_space(layout::TOP_BAR_ACTION_GAP);
+            let loading = matches!(state.sort.load, super::sort::Load::Loading { .. }) || state.sort.job.is_some();
+            if loading {
+                let (spinner_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(layout::TOP_BAR_ICON_SIZE, layout::TOP_BAR_ICON_SIZE),
+                    egui::Sense::hover(),
+                );
+                super::loading_indicator::draw_image_at(ui, spinner_rect, super::colors::TEXT_PRIMARY);
+            } else {
+                let refresh_tex = refresh_texture(ui.ctx());
+                let refresh_resp = ui.add(
+                    egui::Image::new(egui::load::SizedTexture::new(
+                        refresh_tex.id(),
+                        egui::vec2(layout::TOP_BAR_ICON_SIZE, layout::TOP_BAR_ICON_SIZE),
+                    ))
+                    .tint(super::colors::TEXT_PRIMARY)
+                    .sense(egui::Sense::click()),
+                );
+                if refresh_resp
+                    .on_hover_text("Look for newly ingested cards")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    state.sort.load = super::sort::Load::Idle;
+                    state.start_sort_load();
+                }
+            }
+        });
+    });
+}
+
+/// "Back", led by a chevron icon.
+fn back_button(ui: &mut egui::Ui) -> egui::Response {
+    let text_font = egui::FontId::proportional(layout::INGEST_BUTTON_TEXT_SIZE);
+    let text_width = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap("Back".to_owned(), text_font.clone(), egui::Color32::WHITE)
+            .rect
+            .width()
+    });
+    let icon_size = layout::INGEST_BACK_ICON_SIZE;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(
+            icon_size + layout::INGEST_BACK_GAP + text_width,
             ui.spacing().interact_size.y,
         ),
         egui::Sense::click(),
@@ -300,11 +494,11 @@ fn back_button(ui: &mut egui::Ui) -> egui::Response {
         } else {
             super::colors::TEXT_PRIMARY
         };
-        ui.painter().text(
-            egui::pos2(rect.left(), rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            "‹",
-            chevron_font,
+        super::small_icon(
+            ui.painter(),
+            super::SmallIcon::ChevronLeft,
+            egui::pos2(rect.left() + icon_size / 2.0, rect.center().y),
+            icon_size,
             tint,
         );
         ui.painter().text(
@@ -613,6 +807,7 @@ mod tests {
                 sort_order: 0,
             }),
             properties: Default::default(),
+            created_time: None,
         }
     }
 

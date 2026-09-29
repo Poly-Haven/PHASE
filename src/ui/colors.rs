@@ -10,6 +10,9 @@ pub const ACCENT: Color32 = Color32::from_rgb(225, 45, 91);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 238, 238);
 /// Disabled text, used for unavailable rows and disabled actions.
 pub const TEXT_DISABLED: Color32 = Color32::from_gray(80);
+/// Secondary detail that still has to be read, on the darker rows of the sort screen,
+/// where the disabled grey is too faint.
+pub const TEXT_SECONDARY: Color32 = Color32::from_gray(150);
 
 // ── Selector chrome ───────────────────────────────────────────────────────────
 pub const PILL_OPTION_BG: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
@@ -28,6 +31,21 @@ pub const PUSH: Color32 = Color32::from_rgb(180, 100, 255);
 /// invitation rather than as a "this is finished" badge.
 pub const INGEST: egui::Color32 = egui::Color32::from_rgb(80, 220, 110);
 pub const PULL: Color32 = Color32::from_rgb(70, 130, 220);
+
+/// Sorting ingested photos. Blue, a step away from ingest's green, since the two buttons
+/// sit side by side and ask for different things.
+pub const SORT: Color32 = Color32::from_rgb(110, 165, 255);
+
+// ── Sort screen ───────────────────────────────────────────────────────────────
+/// A connection someone drew.
+pub const NOODLE_HUMAN: Color32 = Color32::from_rgb(225, 225, 225);
+/// A connection the matcher made or proposed and someone accepted.
+pub const NOODLE_AUTO: Color32 = Color32::from_rgb(90, 205, 130);
+pub const SOCKET: Color32 = Color32::from_gray(150);
+/// A file square nothing is going to yet.
+pub const SQUARE_IDLE: Color32 = Color32::from_gray(70);
+/// The playground chip: loud on purpose, so nobody mistakes it for the real thing.
+pub const PLAYGROUND: Color32 = Color32::from_rgb(230, 70, 70);
 
 // ── Row message icons ─────────────────────────────────────────────────────────
 pub const MSG_INFO: Color32 = Color32::from_rgb(70, 130, 220);

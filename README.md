@@ -29,6 +29,14 @@ ingest is safe and near-instant: PHASE remembers what it already verified. When 
 `phase_log.txt` is written to the card itself recording what was copied and whether the card is
 safe to format.
 
+## Sorting ingests
+
+While anything in `P:\_INGEST` is unsorted, a **Sort ingests** button shows how many files are waiting. It opens a two-column screen: the ingested photos on the left, grouped the way they were shot (camera, then session, then sets of one camera configuration, so a sun shot or colour chart sits apart from its pano), and the To-do HDRI and Texture cards from Notion on the right.
+
+PHASE connects what it is confident about by itself, using when each card was made, GPS, the time of day in the name, the camera kind and the order a camera shot in. Everything else is joined by dragging a noodle from a set's socket to a card's. Each connection a person makes can make other matches certain, and those are offered in a dialog. Sets can be split with the scissors between two thumbnails and merged with the strip between two rows; Undo and Redo (Ctrl+Z, Ctrl+Shift+Z) cover all of it, and everything survives a restart.
+
+Card names are always shown as valid slugs (`_drone` becomes `_aerial`); typing a new one renames the card in Notion straight away. Nothing moves until **Sort** is confirmed: files then land flat in each asset's `raw` folder, moved on the NAS itself so nothing crosses the network, and a set given to two cards is copied and verified first. Each card's manifest records where every file went, so a card inserted again is not copied off twice, and a `phase_sort_log.txt` beside the ingest folder lets a sort that was interrupted finish cleanly.
+
 # Development
 
 ## Build
@@ -51,11 +59,25 @@ On first launch, PHASE shows a login prompt; pressing **Log in** opens an Auth0 
 
 Debug builds (default) call the local admin backend at `http://localhost:3001/`. Release builds (`cargo build --release`) call `https://admin.polyhaven.com/`. Logs are written to `%APPDATA%\phase\phase.log`.
 
+## Playground
+
+```powershell
+.	arget\debug\phase.exe --playground E:	mp\PHASE_playground
+```
+
+Runs PHASE against a copy of real data without touching Prod or Notion: every root points inside that folder, Notion cards come from JSON fixtures in its `notion` folder (and renames are written there), card detection is off, and a red PLAYGROUND chip stays in the status bar. It keeps its own config and cache. `seed_playground_fixtures` (an ignored test) writes the fixtures from the Notion cache.
+
 ## Test
 
 ```powershell
 cargo test
 ```
+
+A few ignored tests do heavier checks against real data, each pointed at it by an environment variable:
+
+- `sort_screen_walkthrough` drives the real sort screen headlessly with synthetic mouse and keyboard input and writes a PNG after each step (`PHASE_VISUAL_SANDBOX`, `PHASE_VISUAL_OUT`). Nothing takes over the screen, and its config, caches and Notion writes stay in the output folder.
+- `playground_sort_end_to_end` and `playground_sort_survives_being_killed` sort real files inside a playground (`PHASE_PLAYGROUND_SORT`), the second by killing a sort part way and finishing it after a restart. The playground is backed up on the first run and restored at the start of each; `playground_reset` restores it on its own.
+- The `sort::eval` tests replay the matcher and grouping against the team's own pre-sort of a trip.
 
 # Licence
 
