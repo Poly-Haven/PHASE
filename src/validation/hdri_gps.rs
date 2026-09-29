@@ -30,7 +30,18 @@ fn raw_files(root: &Path) -> Vec<PathBuf> {
     if !raw.is_dir() {
         return Vec::new();
     }
-    let mut files: Vec<_> = WalkDir::new(raw)
+    // A processed HDRI may keep unrelated shoots in raw/extra. The pano
+    // frames are the ones whose location belongs to this asset.
+    let pano = raw.join("pano");
+    let pano_files = collect_raw_files(&pano);
+    if !pano_files.is_empty() {
+        return pano_files;
+    }
+    collect_raw_files(&raw)
+}
+
+fn collect_raw_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<_> = WalkDir::new(dir)
         .into_iter()
         .flatten()
         .filter(|entry| entry.file_type().is_file())
@@ -177,7 +188,10 @@ pub(crate) fn run(ctx: &ValidationContext) -> Vec<Finding> {
         Some(text) => match parse_notion_gps(text).map(|notion| distance_m(raw, notion)) {
             Some(distance) if distance > MAX_DISTANCE_M => vec![Finding {
                 severity: Severity::Warning,
-                text: format!("Raw GPS differs from Notion by {}", format_distance(distance)),
+                text: format!(
+                    "Raw GPS differs from Notion by {}",
+                    format_distance(distance)
+                ),
                 dismiss_id: Some("hdri-gps-mismatch"),
                 action: None,
             }],
@@ -323,8 +337,41 @@ mod tests {
         let findings = run(&context(temp.path(), Some("-34.391473, 21.429295")));
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, Severity::Warning);
-        assert!(findings[0].text.starts_with("Raw GPS differs from Notion by "));
+        assert!(findings[0]
+            .text
+            .starts_with("Raw GPS differs from Notion by "));
         assert!(findings[0].text.ends_with("km"));
+    }
+
+    #[test]
+    fn pano_gps_is_used_when_extra_contains_shots_from_elsewhere() {
+        let temp = tempfile::tempdir().unwrap();
+        let raw = temp.path().join("prod/raw");
+        std::fs::create_dir_all(raw.join("extra")).unwrap();
+        std::fs::create_dir_all(raw.join("pano")).unwrap();
+        for index in 0..24 {
+            std::fs::write(
+                raw.join("extra").join(format!("{index:03}.DNG")),
+                tiff_with_gps(-34.30, 20.59),
+            )
+            .unwrap();
+        }
+        for index in 0..12 {
+            std::fs::write(
+                raw.join("pano").join(format!("{index:03}.DNG")),
+                tiff_with_gps(-34.397484, 21.727674),
+            )
+            .unwrap();
+        }
+
+        let files = raw_files(&temp.path().join("prod"));
+        assert_eq!(files.len(), 12);
+        assert!(files.iter().all(|path| path.starts_with(raw.join("pano"))));
+        assert!(run(&context(
+            temp.path(),
+            Some("-34.39748361111111 21.727673777777778")
+        ))
+        .is_empty());
     }
 
     #[test]
