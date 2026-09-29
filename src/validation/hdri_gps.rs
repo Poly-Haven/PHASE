@@ -109,6 +109,14 @@ fn distance_m(a: (f64, f64), b: (f64, f64)) -> f64 {
     2.0 * 6_371_000.0 * h.sqrt().min(1.0).asin()
 }
 
+fn format_distance(distance: f64) -> String {
+    if distance > 1000.0 {
+        format!("{:.1}km", distance / 1000.0)
+    } else {
+        format!("{:.0}m", distance.ceil())
+    }
+}
+
 fn parse_notion_gps(text: &str) -> Option<(f64, f64)> {
     let numbers: Vec<f64> = text
         .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
@@ -166,20 +174,15 @@ pub(crate) fn run(ctx: &ValidationContext) -> Vec<Finding> {
             dismiss_id: None,
             action: Some(FindingAction::AddGps(format!("{:.6}, {:.6}", raw.0, raw.1))),
         }],
-        Some(text) => {
-            match parse_notion_gps(text) {
-                Some(notion) if distance_m(raw, notion) > MAX_DISTANCE_M => vec![Finding {
-                    severity: Severity::Warning,
-                    text: format!(
-                    "GPS differs from Notion by {:.0} m (raw {:.6}, {:.6}; Notion {:.6}, {:.6})",
-                    distance_m(raw, notion), raw.0, raw.1, notion.0, notion.1
-                ),
-                    dismiss_id: Some("hdri-gps-mismatch"),
-                    action: None,
-                }],
-                _ => Vec::new(),
-            }
-        }
+        Some(text) => match parse_notion_gps(text).map(|notion| distance_m(raw, notion)) {
+            Some(distance) if distance > MAX_DISTANCE_M => vec![Finding {
+                severity: Severity::Warning,
+                text: format!("Raw GPS differs from Notion by {}", format_distance(distance)),
+                dismiss_id: Some("hdri-gps-mismatch"),
+                action: None,
+            }],
+            _ => Vec::new(),
+        },
     }
 }
 
@@ -314,14 +317,22 @@ mod tests {
         }
         assert!(run(&context(temp.path(), Some("-34.324188, 21.507299"))).is_empty());
         assert_eq!(
-            run(&context(temp.path(), Some("-34.324208, 21.507299"))).len(),
-            1
+            run(&context(temp.path(), Some("-34.324208, 21.507299")))[0].text,
+            "Raw GPS differs from Notion by 102m"
         );
         let findings = run(&context(temp.path(), Some("-34.391473, 21.429295")));
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, Severity::Warning);
-        assert!(findings[0].text.contains("raw -34.323298, 21.507299"));
-        assert!(findings[0].text.contains("Notion -34.391473, 21.429295"));
+        assert!(findings[0].text.starts_with("Raw GPS differs from Notion by "));
+        assert!(findings[0].text.ends_with("km"));
+    }
+
+    #[test]
+    fn distance_label_switches_to_kilometres_above_one_thousand_metres() {
+        assert_eq!(format_distance(100.01), "101m");
+        assert_eq!(format_distance(1000.0), "1000m");
+        assert_eq!(format_distance(1000.01), "1.0km");
+        assert_eq!(format_distance(12_345.0), "12.3km");
     }
 
     #[test]
