@@ -21,6 +21,7 @@ pub(crate) fn run(ctx: &ValidationContext) -> Vec<Finding> {
                     severity: Severity::Error,
                     text: format!("Missing /staging/{slug}.exr or .hdr in Prod"),
                     dismiss_id: None,
+                    action: None,
                 });
             }
             if !staging.join("colorchart.zip").is_file() {
@@ -28,6 +29,7 @@ pub(crate) fn run(ctx: &ValidationContext) -> Vec<Finding> {
                     severity: Severity::Warning,
                     text: "Missing /staging/colorchart.zip in Prod".into(),
                     dismiss_id: Some("missing-colorchart-zip"),
+                    action: None,
                 });
             }
         }
@@ -37,6 +39,7 @@ pub(crate) fn run(ctx: &ValidationContext) -> Vec<Finding> {
                     severity: Severity::Error,
                     text: format!("Missing /staging/{slug}.blend in Prod"),
                     dismiss_id: None,
+                    action: None,
                 });
             }
             if !staging.join("textures").is_dir() {
@@ -44,6 +47,7 @@ pub(crate) fn run(ctx: &ValidationContext) -> Vec<Finding> {
                     severity: Severity::Error,
                     text: "Missing /staging/textures in Prod".into(),
                     dismiss_id: None,
+                    action: None,
                 });
             }
         }

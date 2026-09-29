@@ -21,6 +21,7 @@ pub(crate) fn run(ctx: &ValidationContext) -> Vec<Finding> {
         severity: Severity::Warning,
         text: "Local files newer than Prod. Push?".into(),
         dismiss_id: None,
+        action: None,
     }]
 }
 

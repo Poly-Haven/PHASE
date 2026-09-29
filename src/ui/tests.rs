@@ -37,6 +37,7 @@ pub(super) fn test_state() -> super::AppState {
         archive_deletes: HashMap::new(),
         status_updates: HashMap::new(),
         title_renames: HashMap::new(),
+        gps_updates: HashMap::new(),
         notion_rx: HashMap::new(),
         pending_conflict: None,
         pending_verification_failure: None,
@@ -798,6 +799,7 @@ fn starting_visible_validation_keeps_cached_results_in_memory() {
             severity: crate::validation::Severity::Warning,
             text: "Cached warning".into(),
             dismiss_id: None,
+            action: None,
         }],
     );
 
@@ -1758,6 +1760,7 @@ fn error_keys_with_prod_folder_only_includes_errored_visible_assets_with_prod_fo
         severity: crate::validation::Severity::Error,
         text: "boom".into(),
         dismiss_id: None,
+        action: None,
     }];
     state
         .validation_results

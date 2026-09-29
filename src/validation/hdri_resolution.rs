@@ -31,6 +31,7 @@ fn findings_for_dimensions(width: u32, height: u32) -> Vec<Finding> {
             severity: Severity::Warning,
             text: format!("HDRI is {width}px wide; expected at least {MIN_WIDTH}px"),
             dismiss_id: Some("hdri-width-too-small"),
+            action: None,
         });
     }
     if !height.is_multiple_of(HEIGHT_MULTIPLE) {
@@ -38,6 +39,7 @@ fn findings_for_dimensions(width: u32, height: u32) -> Vec<Finding> {
             severity: Severity::Warning,
             text: format!("HDRI is {height}px high; expected a multiple of {HEIGHT_MULTIPLE}px"),
             dismiss_id: Some("hdri-height-not-multiple"),
+            action: None,
         });
     }
     findings

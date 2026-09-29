@@ -214,6 +214,7 @@ fn measure_textures(ctx: &ValidationContext) -> (Option<Dimensions>, Vec<Finding
                 "Mixed image resolutions in staging/textures: {summary}. Check {odd_ones_out}"
             ),
             dismiss_id: None,
+            action: None,
         }],
     )
 }

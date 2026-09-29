@@ -4,8 +4,8 @@ use std::thread;
 use std::time::Instant;
 
 use super::{
-    AppState, AssetListState, AssetType, ConflictChoice, PlanJob, RowJob, RowKey, StatusUpdateJob,
-    TitleRenameJob, TransferAction, TransferKind,
+    AppState, AssetListState, AssetType, ConflictChoice, GpsUpdateJob, PlanJob, RowJob, RowKey,
+    StatusUpdateJob, TitleRenameJob, TransferAction, TransferKind,
 };
 use crate::copy::job::JobProgress;
 use crate::copy::plan::{build_archive_plan, Action, Direction, Plan, PullFilterMode};
@@ -193,6 +193,29 @@ pub fn start_title_rename(state: &mut AppState, key: &RowKey, page_id: &str, new
             new_title: new_title_for_job,
         },
     );
+}
+
+pub fn start_gps_update(state: &mut AppState, key: &RowKey, page_id: &str, coordinates: &str) {
+    if state.gps_updates.contains_key(key) {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tokens = state.auth_tokens.clone();
+    let page_id = page_id.to_string();
+    let coordinates = coordinates.to_string();
+    let for_thread = coordinates.clone();
+    thread::spawn(move || {
+        let res = (|| {
+            let (token, refreshed) = crate::auth::ensure_access_token_shared(&tokens)?;
+            crate::notion::set_page_gps_if_empty(&token, &page_id, &for_thread)?;
+            Ok(refreshed)
+        })()
+        .map_err(|e: anyhow::Error| e.to_string());
+        let _ = tx.send(res);
+    });
+    state
+        .gps_updates
+        .insert(key.clone(), GpsUpdateJob { rx, coordinates });
 }
 
 fn status_from_option(option: &StatusOption) -> AssetStatus {

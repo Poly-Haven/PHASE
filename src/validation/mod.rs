@@ -1,4 +1,5 @@
 mod dismissed;
+mod hdri_gps;
 mod hdri_resolution;
 mod local_freshness;
 mod needs_review;
@@ -29,6 +30,12 @@ pub struct Finding {
     pub severity: Severity,
     pub text: String,
     pub dismiss_id: Option<&'static str>,
+    pub action: Option<FindingAction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FindingAction {
+    AddGps(String),
 }
 
 #[derive(Clone, Debug)]
@@ -36,8 +43,10 @@ pub struct Request {
     pub key: RowKey,
     pub status: Option<AssetStatus>,
     pub status_options: Vec<StatusOption>,
+    pub notion_gps: Option<String>,
     pub local_root: PathBuf,
     pub prod_root: PathBuf,
+    pub archive_root: Option<PathBuf>,
 }
 
 pub enum Msg {
@@ -55,8 +64,10 @@ pub(crate) struct ValidationContext {
     pub key: RowKey,
     pub status: Option<AssetStatus>,
     pub status_options: Vec<StatusOption>,
+    pub notion_gps: Option<String>,
     pub local_root: PathBuf,
     pub prod_root: PathBuf,
+    pub archive_root: Option<PathBuf>,
 }
 
 impl From<&Request> for ValidationContext {
@@ -65,8 +76,10 @@ impl From<&Request> for ValidationContext {
             key: request.key.clone(),
             status: request.status.clone(),
             status_options: request.status_options.clone(),
+            notion_gps: request.notion_gps.clone(),
             local_root: request.local_root.clone(),
             prod_root: request.prod_root.clone(),
+            archive_root: request.archive_root.clone(),
         }
     }
 }
@@ -112,6 +125,12 @@ pub(crate) fn all_checks() -> &'static [Check] {
             run: hdri_resolution::run,
         },
         Check {
+            // Walks raw paths, then reads at most twelve small EXIF headers.
+            _name: "hdri-gps",
+            weight: 3,
+            run: hdri_gps::run,
+        },
+        Check {
             // Walks staging/textures and reads each header (memoised), so this
             // is the heaviest check by some margin.
             _name: "resolution",
@@ -138,8 +157,10 @@ pub(crate) fn validate_asset(
         },
         status: status.cloned(),
         status_options: status_options.to_vec(),
+        notion_gps: None,
         local_root: local_root.to_path_buf(),
         prod_root: prod_root.to_path_buf(),
+        archive_root: None,
     };
     all_checks()
         .iter()

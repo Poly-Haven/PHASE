@@ -200,6 +200,40 @@ pub fn rename_page_title(token: &str, page_id: &str, new_title: &str) -> Result<
     Ok(())
 }
 
+pub fn set_page_gps_if_empty(token: &str, page_id: &str, coordinates: &str) -> Result<()> {
+    if let Some(dir) = crate::playground::dir() {
+        let mut list = crate::playground::load_fixture("hdris")?;
+        let asset = list.assets.iter_mut().find(|asset| asset.page_id == page_id)
+            .ok_or_else(|| anyhow!("no playground HDRI card {page_id}"))?;
+        if asset.properties.get("GPS").and_then(|value| value.as_str())
+            .is_some_and(|text| !text.trim().is_empty()) {
+            return Err(anyhow!("GPS already set on this playground card"));
+        }
+        asset.properties.insert("GPS".into(), serde_json::Value::String(coordinates.to_owned()));
+        return crate::config::save_text_atomically(
+            &dir.join("notion").join("hdris.json"),
+            &serde_json::to_string_pretty(&list)?,
+        );
+    }
+    let client = client()?;
+    let url = format!(
+        "{}api/phase/assets/{page_id}/gps",
+        crate::auth::phase_api_base_url()
+    );
+    let resp = client
+        .patch(url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "gps": coordinates }))
+        .send()
+        .context("HTTP request to update PHASE asset GPS")?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        return Err(anyhow!("PHASE asset GPS API error {status}: {text}"));
+    }
+    Ok(())
+}
+
 fn client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))

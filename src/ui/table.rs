@@ -20,6 +20,7 @@ pub enum RowMsgAction {
     DeleteLocalFiles,
     /// Rename the Notion page title to this fixed slug.
     RenameTitle(String),
+    AddGps(String),
     /// Copy this asset's Prod files to the archive drive, then delete Prod.
     Archive,
     /// Open the Notion database for this asset type in a browser (shown on
@@ -280,7 +281,10 @@ impl RowView {
                 kind: Self::msg_kind_from_validation_severity(finding.severity),
                 text: finding.text.clone(),
                 link: None,
-                action: None,
+                action: finding.action.as_ref().map(|action| match action {
+                    crate::validation::FindingAction::AddGps(coordinates) =>
+                        RowMsgAction::AddGps(coordinates.clone()),
+                }),
                 dismiss_key: finding
                     .dismiss_id
                     .map(|dismiss_id| crate::validation::dismissal_key(&key, dismiss_id)),
@@ -1472,6 +1476,7 @@ fn action_label(action: &RowMsgAction) -> String {
         RowMsgAction::CreateProdFolder => "Create?".to_string(),
         RowMsgAction::DeleteLocalFiles => "Delete local files?".to_string(),
         RowMsgAction::RenameTitle(slug) => format!("Rename to {slug}"),
+        RowMsgAction::AddGps(_) => "add to Notion?".to_string(),
         RowMsgAction::Archive => "Archive files?".to_string(),
         RowMsgAction::OpenNotion => "Open Notion".to_string(),
     }
@@ -1500,6 +1505,17 @@ fn handle_row_message_action(state: &mut AppState, key: &RowKey, action: &RowMsg
                 }
             }) {
                 super::start_title_rename(state, key, &page_id, new_title);
+            }
+        }
+        RowMsgAction::AddGps(coordinates) => {
+            if let Some(page_id) = state.assets_by_type.get(&key.asset_type).and_then(|s| {
+                if let AssetListState::Loaded(list) = s {
+                    list.assets.iter().find(|a| a.slug == key.slug).map(|a| a.page_id.clone())
+                } else {
+                    None
+                }
+            }) {
+                super::start_gps_update(state, key, &page_id, coordinates);
             }
         }
         RowMsgAction::OpenNotion => {

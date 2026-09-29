@@ -33,6 +33,7 @@ pub(crate) fn run(ctx: &ValidationContext) -> Vec<Finding> {
             severity: Severity::Error,
             text: format!("Unexpected root entries: {}", unexpected.join(", ")),
             dismiss_id: None,
+            action: None,
         }]
     }
 }

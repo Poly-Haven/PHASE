@@ -21,7 +21,7 @@ pub use textures::*;
 
 pub use jobs::{
     create_prod_folder, execute_after_conflict, start_archive, start_job, start_status_update,
-    start_title_rename, start_unarchive,
+    start_gps_update, start_title_rename, start_unarchive,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -380,6 +380,11 @@ pub struct TitleRenameJob {
     pub new_title: String,
 }
 
+pub struct GpsUpdateJob {
+    pub rx: Receiver<Result<Option<AuthTokens>, String>>,
+    pub coordinates: String,
+}
+
 pub struct UpdateInstallJob {
     pub rx: Receiver<Result<(), String>>,
     pub version: String,
@@ -560,6 +565,7 @@ pub struct AppState {
     pub archive_deletes: HashMap<RowKey, ArchiveDelete>,
     pub status_updates: HashMap<RowKey, StatusUpdateJob>,
     pub title_renames: HashMap<RowKey, TitleRenameJob>,
+    pub gps_updates: HashMap<RowKey, GpsUpdateJob>,
     pub notion_rx: HashMap<AssetType, Receiver<Result<(AssetList, Option<AuthTokens>), String>>>,
     pub pending_conflict: Option<PendingConflict>,
     pub pending_verification_failure: Option<PendingVerificationFailure>,
@@ -860,6 +866,7 @@ impl AppState {
             archive_deletes: HashMap::new(),
             status_updates: HashMap::new(),
             title_renames: HashMap::new(),
+            gps_updates: HashMap::new(),
             notion_rx: HashMap::new(),
             pending_conflict: None,
             pending_verification_failure: None,
@@ -1921,8 +1928,10 @@ impl AppState {
                 key: key.clone(),
                 status: asset.status.clone(),
                 status_options,
+                notion_gps: asset.properties.get("GPS").and_then(|value| value.as_str()).map(str::to_owned),
                 local_root: self.local_root_for(key.asset_type).join(&key.slug),
                 prod_root: self.prod_root_for(key.asset_type).join(&key.slug),
+                archive_root: Some(self.archive_root_for(key.asset_type).join(&key.slug)),
             });
         }
         requests
@@ -2249,6 +2258,38 @@ impl AppState {
                         self.error_banner =
                             Some(format!("Title rename failed for {}: {msg}", key.slug));
                     }
+                }
+            }
+        }
+
+        let gps_update_keys: Vec<RowKey> = self.gps_updates.keys().cloned().collect();
+        for key in gps_update_keys {
+            let res = self.gps_updates.get(&key).and_then(|job| job.rx.try_recv().ok());
+            let Some(res) = res else { continue };
+            let Some(job) = self.gps_updates.remove(&key) else { continue };
+            match res {
+                Ok(tokens) => {
+                    if let Some(tokens) = tokens {
+                        self.store_tokens(&tokens);
+                        self.refresh_logged_in_identity();
+                        if let Err(err) = crate::config::save(&self.config) {
+                            self.error_banner = Some(format!("Failed to save refreshed login: {err}"));
+                        }
+                    }
+                    if let Some(AssetListState::Loaded(list)) = self.assets_by_type.get_mut(&key.asset_type) {
+                        if let Some(asset) = list.assets.iter_mut().find(|asset| asset.slug == key.slug) {
+                            asset.properties.insert("GPS".into(), serde_json::Value::String(job.coordinates));
+                        }
+                        let _ = crate::cache::save(key.asset_type.cache_name(), list);
+                    }
+                    self.sort.cards_stale = true;
+                    self.queue_revalidation(vec![key]);
+                }
+                Err(msg) => {
+                    if crate::auth::is_auth_required_error(&msg) {
+                        self.require_login(&format!("GPS update for {}", key.slug), &msg);
+                    }
+                    self.error_banner = Some(format!("GPS update failed for {}: {msg}", key.slug));
                 }
             }
         }
