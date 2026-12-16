@@ -14,7 +14,7 @@ pub fn cache_name() -> &'static str {
 
 pub fn fetch_published_assets() -> Result<PublishedAssets> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent(concat!("PolyHavenPhase/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("PHVN-Phase/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()
         .context("building HTTP client")?;
