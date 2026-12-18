@@ -37,6 +37,7 @@ pub(super) fn test_state() -> super::AppState {
         archive_deletes: HashMap::new(),
         status_updates: HashMap::new(),
         title_renames: HashMap::new(),
+        renames: Default::default(),
         gps_updates: HashMap::new(),
         notion_rx: HashMap::new(),
         pending_conflict: None,
@@ -193,6 +194,7 @@ fn asset(slug: &str, author: &str, group: StatusGroup) -> Asset {
             sort_order: 0,
         }),
         properties: Default::default(),
+        created_time: None,
     }
 }
 
@@ -212,6 +214,7 @@ fn needs_review_asset(slug: &str, author: &str) -> Asset {
             sort_order: 1,
         }),
         properties: Default::default(),
+        created_time: None,
     }
 }
 
@@ -1386,6 +1389,7 @@ fn a_restart_waits_for_transfers_to_finish() {
         },
         super::PlanJob {
             kind: TransferKind::Push,
+            checking: false,
             rx,
         },
     );
@@ -1839,4 +1843,133 @@ fn delete_prod_after_archive_refuses_when_prod_gained_an_unarchived_file() {
     assert!(result.is_err(), "expected delete to be refused");
     assert!(prod.join("raw/added_later.exr").exists(), "prod must be left intact");
     assert!(prod.join("raw/wood.exr").exists());
+}
+
+fn renamed_log() -> crate::rename::Snapshot {
+    let mut log = crate::rename::Snapshot::default();
+    log.merge(crate::rename::Response {
+        cursor: 1,
+        renames: vec![serde_json::from_value(serde_json::json!({
+            "operation_id": "op", "page_id": "page-1", "asset_type": "hdris",
+            "old_slug": "old_name", "new_slug": "new_name", "state": "done",
+            "pending": false, "by": "Greg", "at_unix_ms": 0
+        }))
+        .unwrap()],
+    });
+    log
+}
+
+/// What the background check said about a transfer that was started.
+fn refusal(state: &mut super::AppState, key: &super::RowKey) -> String {
+    let job = state.plan_jobs.remove(key).expect("the transfer waits on its check");
+    assert!(job.checking, "the row says it is checking renames");
+    let error = job
+        .rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the check answers")
+        .expect_err("a refused write plans nothing");
+    error.strip_prefix(super::rename::REFUSED).expect("a refusal, not a plan failure").to_string()
+}
+
+#[test]
+fn prod_writes_wait_on_a_background_check_and_are_refused_without_a_readable_log() {
+    let key = super::RowKey {
+        asset_type: super::AssetType::Hdris,
+        slug: "old_name".into(),
+    };
+    // No login here, so the log cannot be read: every write to Prod fails closed.
+    for action in [super::TransferAction::PushAll, super::TransferAction::PushStagingOnly] {
+        let mut state = test_state();
+        super::start_job(&mut state, &key, action);
+        assert!(state.error_banner.is_none(), "the UI thread does not wait for the log");
+        assert!(refusal(&mut state, &key).contains("rename log"));
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = test_state();
+    state.config.prod_root = temp.path().join("Assets");
+    state.config.archive_root = temp.path().join("Archive");
+    std::fs::create_dir_all(state.config.prod_root.join("HDRIs/old_name")).unwrap();
+    std::fs::create_dir_all(state.config.archive_root.join("HDRIs/old_name")).unwrap();
+    super::start_archive(&mut state, &key);
+    assert!(refusal(&mut state, &key).contains("rename log"));
+    super::start_unarchive(&mut state, &key);
+    assert!(refusal(&mut state, &key).contains("rename log"));
+}
+
+#[test]
+fn a_push_of_a_copy_still_on_old_names_is_refused_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = test_state();
+    state.config.local_root = temp.path().to_path_buf();
+    std::fs::create_dir_all(temp.path().join("HDRIs/new_name/staging")).unwrap();
+    std::fs::write(temp.path().join("HDRIs/new_name/staging/old_name.exr"), b"x").unwrap();
+    state.renames.conflicts.push(crate::rename::Conflict {
+        page_id: "page-1".into(),
+        asset_type: "hdris".into(),
+        new_slug: "new_name".into(),
+        old_slugs: vec!["old_name".into()],
+    });
+    let key = super::RowKey {
+        asset_type: super::AssetType::Hdris,
+        slug: "new_name".into(),
+    };
+    super::start_job(&mut state, &key, super::TransferAction::PushAll);
+    assert!(state.plan_jobs.is_empty());
+    assert!(state.error_banner.as_deref().unwrap().contains("HAT › Change Slug"));
+}
+
+#[test]
+fn rename_in_admin_is_for_editors_and_admins_when_the_role_is_known() {
+    let mut state = test_state();
+    assert!(state.can_rename_in_admin(), "no known role: shown to everyone");
+    for (role, allowed) in [
+        ("Unknown", true),
+        ("Admin", true),
+        ("editor", true),
+        ("Operator, Editor", true),
+        ("Author", false),
+        ("Operator", false),
+    ] {
+        state.logged_in_identity = Some(crate::auth::LoggedInIdentity {
+            name: "Ada".into(),
+            user_id: "auth0|abc123".into(),
+            role: role.into(),
+        });
+        assert_eq!(state.can_rename_in_admin(), allowed, "{role}");
+    }
+    let key = super::RowKey {
+        asset_type: super::AssetType::Textures,
+        slug: "bad slug".into(),
+    };
+    assert_eq!(
+        super::rename::admin_url(&key),
+        "https://admin.polyhaven.com/slugCheck?s=bad%20slug&t=textures"
+    );
+}
+
+#[test]
+fn a_stale_local_folder_and_a_marker_show_their_messages() {
+    let mut state = test_state();
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join("HDRIs/old_name")).unwrap();
+    state.config.local_root = temp.path().to_path_buf();
+    state.renames.snapshot = Some(renamed_log());
+    state.rescan_renames();
+    let key = super::RowKey {
+        asset_type: super::AssetType::Hdris,
+        slug: "old_name".into(),
+    };
+    let messages = state.rename_messages(&key, None);
+    assert!(messages[0].text.starts_with("old_name was renamed to new_name by Greg on 1970-01-01"));
+    assert!(matches!(messages[0].action, Some(super::table::RowMsgAction::UpdateLocalCopy)));
+
+    state.renames.conflicts.push(crate::rename::Conflict {
+        page_id: "page-1".into(),
+        asset_type: "hdris".into(),
+        new_slug: "new_name".into(),
+        old_slugs: vec!["old_name".into()],
+    });
+    let current = super::RowKey { slug: "new_name".into(), ..key };
+    let notes = state.rename_messages(&current, Some("page-1"));
+    assert!(notes[0].text.contains("HAT › Change Slug to `new_name`"));
 }

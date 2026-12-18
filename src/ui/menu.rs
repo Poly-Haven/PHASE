@@ -613,6 +613,7 @@ mod tests {
                 sort_order: 0,
             }),
             properties: Default::default(),
+            created_time: None,
         }
     }
 

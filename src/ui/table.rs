@@ -18,8 +18,10 @@ pub enum MsgKind {
 pub enum RowMsgAction {
     CreateProdFolder,
     DeleteLocalFiles,
-    /// Rename the Notion page title to this fixed slug.
-    RenameTitle(String),
+    /// Open admin's slug check, where assets are renamed.
+    RenameInAdmin,
+    /// Rename a local folder (and its files) that is still under an old name.
+    UpdateLocalCopy,
     AddGps(String),
     /// Copy this asset's Prod files to the archive drive, then delete Prod.
     Archive,
@@ -48,6 +50,7 @@ pub fn draw(state: &mut AppState, ui: &mut egui::Ui) {
     let mut has_loaded_list = false;
     let mut loading_count = 0;
     let mut errors = Vec::new();
+    let can_rename = state.can_rename_in_admin();
 
     for t in selected_types.iter().copied() {
         match state.assets_by_type.get(&t) {
@@ -87,7 +90,7 @@ pub fn draw(state: &mut AppState, ui: &mut egui::Ui) {
                                 .get(&key)
                                 .copied()
                                 .and_then(crate::validation::resolution::label);
-                            RowView::from_asset(
+                            let mut row = RowView::from_asset(
                                 t,
                                 a,
                                 exists,
@@ -98,7 +101,13 @@ pub fn draw(state: &mut AppState, ui: &mut egui::Ui) {
                                 &validation_findings,
                                 &state.dismissed_warning_keys,
                                 resolution,
-                            )
+                            );
+                            row.messages
+                                .extend(state.rename_messages(&key, Some(&a.page_id)));
+                            if !can_rename {
+                                row.hide_rename_link();
+                            }
+                            row
                         }),
                 );
             }
@@ -110,7 +119,13 @@ pub fn draw(state: &mut AppState, ui: &mut egui::Ui) {
         if let Some(orphans) = state.orphans_by_type.get(&t) {
             for orphan in orphans {
                 if orphan_matches_filters(orphan, &filters, &status_groups, &search_query) {
-                    rows.push(RowView::from_orphan(t, orphan));
+                    let mut row = RowView::from_orphan(t, orphan);
+                    let key = RowKey {
+                        asset_type: t,
+                        slug: orphan.slug.clone(),
+                    };
+                    row.messages.extend(state.rename_messages(&key, None));
+                    rows.push(row);
                 }
             }
         }
@@ -194,6 +209,16 @@ struct RowView {
 }
 
 impl RowView {
+    /// For people who cannot rename assets: the message stays, without the link to admin.
+    fn hide_rename_link(&mut self) {
+        for msg in &mut self.messages {
+            if matches!(msg.action, Some(RowMsgAction::RenameInAdmin)) {
+                msg.action = None;
+                msg.text = msg.text.trim_end_matches(" ·").to_string();
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn from_asset(
         asset_type: super::AssetType,
@@ -220,7 +245,7 @@ impl RowView {
         if let Some(text) = crate::slug::message(&a.slug) {
             let fixed = crate::slug::fix(&a.slug);
             let (action, display_text) = if !fixed.is_empty() && fixed != a.slug {
-                (Some(RowMsgAction::RenameTitle(fixed)), format!("{text} ·"))
+                (Some(RowMsgAction::RenameInAdmin), format!("{text} ·"))
             } else {
                 (None, text)
             };
@@ -912,11 +937,12 @@ fn draw_row(state: &mut AppState, ui: &mut egui::Ui, key: &RowKey, row: &RowView
     });
 
     // Row 1 RTL: push section (or planning / copy progress / archive-delete)
-    if state.plan_jobs.contains_key(key) {
+    if let Some(plan_job) = state.plan_jobs.get(key) {
+        let label = if plan_job.checking { "Checking renames…" } else { "Planning…" };
         ui.allocate_ui_at_rect(row1_rect, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(layout::ROW_SECTION_PADDING);
-                ui.colored_label(colors::TEXT_DISABLED, "Planning…");
+                ui.colored_label(colors::TEXT_DISABLED, label);
             });
         });
     } else if state.archive_deletes.contains_key(key) {
@@ -1475,7 +1501,8 @@ fn action_label(action: &RowMsgAction) -> String {
     match action {
         RowMsgAction::CreateProdFolder => "Create?".to_string(),
         RowMsgAction::DeleteLocalFiles => "Delete local files?".to_string(),
-        RowMsgAction::RenameTitle(slug) => format!("Rename to {slug}"),
+        RowMsgAction::RenameInAdmin => "Rename in admin".to_string(),
+        RowMsgAction::UpdateLocalCopy => "Update local copy".to_string(),
         RowMsgAction::AddGps(_) => "add to Notion?".to_string(),
         RowMsgAction::Archive => "Archive files?".to_string(),
         RowMsgAction::OpenNotion => "Open Notion".to_string(),
@@ -1493,19 +1520,11 @@ fn handle_row_message_action(state: &mut AppState, key: &RowKey, action: &RowMsg
         RowMsgAction::Archive => {
             state.request_archive(key);
         }
-        RowMsgAction::RenameTitle(new_title) => {
-            if let Some(page_id) = state.assets_by_type.get(&key.asset_type).and_then(|s| {
-                if let AssetListState::Loaded(list) = s {
-                    list.assets
-                        .iter()
-                        .find(|a| a.slug == key.slug)
-                        .map(|a| a.page_id.clone())
-                } else {
-                    None
-                }
-            }) {
-                super::start_title_rename(state, key, &page_id, new_title);
-            }
+        RowMsgAction::RenameInAdmin => {
+            let _ = open::that(super::rename::admin_url(key));
+        }
+        RowMsgAction::UpdateLocalCopy => {
+            state.start_local_copy_update(key);
         }
         RowMsgAction::AddGps(coordinates) => {
             if let Some(page_id) = state.assets_by_type.get(&key.asset_type).and_then(|s| {
@@ -1930,6 +1949,7 @@ mod tests {
             url: String::new(),
             status: None,
             properties: Default::default(),
+            created_time: None,
         };
         assert_eq!(asset.vault(), None);
 
@@ -2308,6 +2328,7 @@ mod tests {
             url: String::new(),
             status: Some(status("approved", "Approved")),
             properties: Default::default(),
+            created_time: None,
         };
         let row = RowView::from_asset(
             crate::ui::AssetType::Hdris,

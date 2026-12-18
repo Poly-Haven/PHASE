@@ -28,6 +28,10 @@ pub struct Asset {
     /// by the admin API (see `vault`).
     #[serde(default)]
     pub properties: std::collections::HashMap<String, serde_json::Value>,
+    /// When the Notion card was created (ISO 8601, UTC, to the minute). Cards are often
+    /// made on the spot, so this is the strongest link between a card and its photos.
+    #[serde(default)]
+    pub created_time: Option<String>,
 }
 
 impl Asset {
@@ -119,6 +123,12 @@ struct StatusUpdateResponse {
 
 /// Fetch assets from the PHASE backend. Sorted by slug for stable UI display.
 pub fn fetch_assets(token: &str, asset_type: &str) -> Result<AssetList> {
+    if crate::playground::dir().is_some() {
+        let mut list = crate::playground::load_fixture(asset_type)?;
+        list.assets.sort_by_key(|asset| asset.slug.to_lowercase());
+        list.statuses.sort_by_key(|status| status.sort_order);
+        return Ok(list);
+    }
     let client = client()?;
     let url = format!(
         "{}api/phase/assets?type={asset_type}",
@@ -147,6 +157,9 @@ pub fn fetch_assets(token: &str, asset_type: &str) -> Result<AssetList> {
 }
 
 pub fn update_page_status(token: &str, page_id: &str, status: &StatusOption) -> Result<()> {
+    if crate::playground::dir().is_some() {
+        return crate::playground::update_page_status(page_id, status);
+    }
     let client = client()?;
     let url = format!(
         "{}api/phase/assets/{page_id}/status",
@@ -176,6 +189,9 @@ pub fn update_page_status(token: &str, page_id: &str, status: &StatusOption) -> 
 }
 
 pub fn rename_page_title(token: &str, page_id: &str, new_title: &str) -> Result<()> {
+    if crate::playground::dir().is_some() {
+        return crate::playground::rename_page_title(page_id, new_title);
+    }
     let client = client()?;
     let url = format!(
         "{}api/phase/assets/{page_id}/title",

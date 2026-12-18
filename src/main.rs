@@ -6,8 +6,10 @@ mod config;
 mod copy;
 mod ingest;
 mod notion;
+mod playground;
 mod polyhaven;
 mod removable_media;
+mod rename;
 mod slug;
 mod taskbar;
 mod ui;
@@ -45,9 +47,14 @@ fn default_window_size() -> [f32; 2] {
 }
 
 fn main() -> eframe::Result<()> {
+    playground::init_from_args();
     init_logging();
     log::info!("PHASE {} starting", env!("CARGO_PKG_VERSION"));
-    let cfg = config::load().unwrap_or_default();
+    let mut cfg = config::load().unwrap_or_default();
+    if let Some(dir) = playground::dir() {
+        log::info!("Running in the playground at {}", dir.display());
+        playground::apply_roots(&mut cfg);
+    }
 
     let size = cfg.window_size.unwrap_or_else(default_window_size);
     let mut viewport = egui::ViewportBuilder::default()

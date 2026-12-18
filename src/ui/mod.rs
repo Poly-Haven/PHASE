@@ -14,6 +14,7 @@ mod menu;
 mod scripts;
 mod status_groups;
 pub mod table;
+mod rename;
 mod textures;
 mod thumbnails;
 
@@ -404,6 +405,8 @@ pub struct ValidationJob {
 /// A background thread is building the copy plan for this asset.
 pub struct PlanJob {
     pub kind: TransferKind,
+    /// The rename log is being read first; nothing is planned until it allows the write.
+    pub checking: bool,
     pub rx: Receiver<Result<Plan, String>>,
 }
 
@@ -565,6 +568,8 @@ pub struct AppState {
     pub archive_deletes: HashMap<RowKey, ArchiveDelete>,
     pub status_updates: HashMap<RowKey, StatusUpdateJob>,
     pub title_renames: HashMap<RowKey, TitleRenameJob>,
+    /// Asset renames made in admin, which PHASE follows.
+    pub renames: rename::RenameState,
     pub gps_updates: HashMap<RowKey, GpsUpdateJob>,
     pub notion_rx: HashMap<AssetType, Receiver<Result<(AssetList, Option<AuthTokens>), String>>>,
     pub pending_conflict: Option<PendingConflict>,
@@ -866,6 +871,7 @@ impl AppState {
             archive_deletes: HashMap::new(),
             status_updates: HashMap::new(),
             title_renames: HashMap::new(),
+            renames: rename::RenameState::load(),
             gps_updates: HashMap::new(),
             notion_rx: HashMap::new(),
             pending_conflict: None,
@@ -1303,6 +1309,7 @@ impl AppState {
             self.assets_by_type.insert(t, AssetListState::Loading);
         }
         self.refreshing.insert(t);
+        self.refresh_renames();
         let (tx, rx) = channel();
         let tokens = self.auth_tokens.clone();
         let asset_type = t.api_type().to_string();
@@ -2134,6 +2141,7 @@ impl AppState {
                             self.assets_by_type.insert(t, AssetListState::Loaded(list));
                             self.rebuild_prod_folder_cache();
                             self.rebuild_local_folder_cache();
+                            self.rescan_renames();
                             self.start_validation_for_visible_assets();
                         }
                     }
@@ -2158,6 +2166,7 @@ impl AppState {
             }
             self.rebuild_prod_folder_cache();
             self.rebuild_local_folder_cache();
+            self.rescan_renames();
             self.start_validation_for_visible_assets();
 
             if let Some(res) = self.published_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -2282,7 +2291,6 @@ impl AppState {
                         }
                         let _ = crate::cache::save(key.asset_type.cache_name(), list);
                     }
-                    self.sort.cards_stale = true;
                     self.queue_revalidation(vec![key]);
                 }
                 Err(msg) => {
@@ -2420,7 +2428,10 @@ impl AppState {
                 let kind = self.plan_jobs.remove(&k).unwrap().kind;
                 match result {
                     Err(e) => {
-                        self.error_banner = Some(format!("Plan failed for {}: {e}", k.slug));
+                        self.error_banner = Some(match e.strip_prefix(rename::REFUSED) {
+                            Some(refusal) => refusal.to_string(),
+                            None => format!("Plan failed for {}: {e}", k.slug),
+                        });
                     }
                     Ok(mut plan) => {
                         if kind.touches_archive() {
@@ -2557,6 +2568,7 @@ impl AppState {
             .retain(|_, toast| toast.created_at.elapsed() < Duration::from_secs(5));
 
         self.pump_logged_in_identity();
+        self.pump_renames();
         self.pump_periodic_notion_refresh();
         self.pump_file_watcher();
         self.pump_card_detection();
@@ -3160,6 +3172,7 @@ pub fn draw(state: &mut AppState, ctx: &egui::Context) {
         || !state.plan_jobs.is_empty()
         || state.prod_cache_rx.is_some()
         || state.identity_rx.is_some()
+        || state.renames.is_busy()
         || !state.verifications.is_empty()
         || !state.archive_deletes.is_empty()
         || state.validation_job.is_some()
