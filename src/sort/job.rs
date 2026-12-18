@@ -186,14 +186,26 @@ pub fn recover_from_log(card: &mut CardIngest, prod_root: &Path) -> usize {
 /// The one part of the job that talks to Notion, so the rest can be tested without it.
 pub type Rename = dyn Fn(&str, &str) -> Result<(), String> + Send;
 
+/// Whether a card may be written to at all, checked before its folder is made or its title
+/// patched: an asset being renamed in admin, or one whose rename log could not be read,
+/// must be left alone.
+pub type Guard = dyn Fn(&CardPlan) -> Result<(), String> + Send;
+
 /// Run a sort plan. Blocking: call from a worker thread.
-pub fn run(plan: SortPlan, rename: &Rename, tx: &Sender<SortMsg>, cancel: &AtomicBool) {
+pub fn run(plan: SortPlan, rename: &Rename, guard: &Guard, tx: &Sender<SortMsg>, cancel: &AtomicBool) {
     let mut summary = Summary::default();
     let total = plan.files.len();
 
     // Cards first: a folder whose name Notion disagrees with is worse than no folder.
     let mut ready: HashMap<String, CardPlan> = HashMap::new();
     for card in &plan.cards {
+        if let Err(error) = guard(card) {
+            let _ = tx.send(SortMsg::CardFailed {
+                page_id: card.page_id.clone(),
+                error,
+            });
+            continue;
+        }
         if let Some(old) = &card.rename_from {
             if let Err(error) = rename(&card.page_id, &card.slug) {
                 log::warn!("Renaming {old} to {} failed: {error}", card.slug);
@@ -439,8 +451,12 @@ mod tests {
     }
 
     fn run_plan(plan: SortPlan, rename: &Rename) -> (Summary, Vec<SortMsg>) {
+        run_guarded(plan, rename, &|_| Ok(()))
+    }
+
+    fn run_guarded(plan: SortPlan, rename: &Rename, guard: &Guard) -> (Summary, Vec<SortMsg>) {
         let (tx, rx) = channel();
-        run(plan, rename, &tx, &AtomicBool::new(false));
+        run(plan, rename, guard, &tx, &AtomicBool::new(false));
         let messages: Vec<SortMsg> = rx.try_iter().collect();
         let summary = messages
             .iter()
@@ -524,6 +540,32 @@ mod tests {
         assert!(file.src.exists());
         assert!(!temp.path().join("Assets/HDRIs/commando_kelder").exists());
         assert!(messages.iter().any(|m| matches!(m, SortMsg::CardFailed { .. })));
+    }
+
+    #[test]
+    fn a_guarded_card_gets_no_folder_and_no_notion_patch() {
+        let temp = tempfile::tempdir().unwrap();
+        let ingest = temp.path().join("_INGEST");
+        let file = ingest_file(&ingest, "CARD", "DCIM/100/PHC_1.NEF", b"one");
+        let patched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = patched.clone();
+        let rename: Box<Rename> = Box::new(move |_, _| {
+            seen.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        let guard: Box<Guard> = Box::new(|_| Err("being renamed in admin".into()));
+        let (summary, messages) = run_guarded(
+            plan(temp.path(), vec![kelder(Some("Commando_kelder"))], vec![file.clone()]),
+            &*rename,
+            &*guard,
+        );
+        assert_eq!(summary.moved, 0);
+        assert!(file.src.exists());
+        assert!(!patched.load(Ordering::Relaxed), "the title must not be patched");
+        assert!(!temp.path().join("Assets/HDRIs/commando_kelder").exists());
+        assert!(messages
+            .iter()
+            .any(|m| matches!(m, SortMsg::CardFailed { error, .. } if error.contains("being renamed"))));
     }
 
     #[test]

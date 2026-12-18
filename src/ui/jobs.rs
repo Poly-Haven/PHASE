@@ -34,19 +34,29 @@ pub fn start_archive(state: &mut AppState, key: &RowKey) {
         state.error_banner = Some(format!("Cannot archive {}: no Prod folder", key.slug));
         return;
     }
+    let guard = match state.prod_write_guard(key, false) {
+        Ok(guard) => guard,
+        Err(message) => {
+            state.error_banner = Some(message);
+            return;
+        }
+    };
     state.clear_transfer_estimates_for_key(key);
     state.validation_results.remove(key);
     state.row_toasts.remove(key);
     let (tx, rx) = channel::<Result<Plan, String>>();
     thread::spawn(move || {
         // Archive plan skips `.tif`/`.tiff` under the top-level `work` folder.
-        let result = build_archive_plan(&src_root, &dst_root).map_err(|e| e.to_string());
+        let result = guard()
+            .map_err(|why| format!("{}{why}", super::rename::REFUSED))
+            .and_then(|()| build_archive_plan(&src_root, &dst_root).map_err(|e| e.to_string()));
         let _ = tx.send(result);
     });
     state.plan_jobs.insert(
         key.clone(),
         PlanJob {
             kind: TransferKind::Archive,
+            checking: true,
             rx,
         },
     );
@@ -99,12 +109,32 @@ fn start_planned_transfer(
     // while the job runs. Fresh validation fires automatically after the job finishes.
     state.validation_results.remove(key);
     state.row_toasts.remove(key);
+    // A write to Prod waits for the rename log: an asset being renamed, an old folder name
+    // or an unreadable log would have it recreate or overwrite the wrong Prod folder.
+    let guard = match kind {
+        TransferKind::Push | TransferKind::Unarchive => {
+            match state.prod_write_guard(key, kind == TransferKind::Push) {
+                Ok(guard) => Some(guard),
+                Err(message) => {
+                    state.error_banner = Some(message);
+                    return;
+                }
+            }
+        }
+        TransferKind::Pull | TransferKind::Archive => None,
+    };
+    let checking = guard.is_some();
     let (tx, rx) = channel::<Result<Plan, String>>();
     thread::spawn(move || {
-        let result = AppState::build_transfer_plan(direction, src_root, dst_root, pull_filter);
+        let result = guard
+            .map_or(Ok(()), |guard| guard())
+            .map_err(|why| format!("{}{why}", super::rename::REFUSED))
+            .and_then(|()| {
+                AppState::build_transfer_plan(direction, src_root, dst_root, pull_filter)
+            });
         let _ = tx.send(result);
     });
-    state.plan_jobs.insert(key.clone(), PlanJob { kind, rx });
+    state.plan_jobs.insert(key.clone(), PlanJob { kind, checking, rx });
 }
 
 pub(super) fn spawn_copy_job(state: &mut AppState, key: RowKey, kind: TransferKind, plan: Plan) {

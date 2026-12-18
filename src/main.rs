@@ -9,6 +9,7 @@ mod notion;
 mod playground;
 mod polyhaven;
 mod removable_media;
+mod rename;
 mod slug;
 mod sort;
 mod taskbar;

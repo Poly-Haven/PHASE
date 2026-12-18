@@ -729,14 +729,24 @@ impl AppState {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let tokens = self.auth_tokens.clone();
+        let guard_tokens = self.auth_tokens.clone();
+        let sink = self.token_sink();
+        let guard_sink = sink.clone();
         let total = plan.files.len();
         log::info!("Sorting {total} files into {} cards", plan.cards.len());
         thread::spawn(move || {
             let rename = move |page_id: &str, title: &str| -> Result<(), String> {
-                let (token, _) = crate::auth::ensure_access_token_shared(&tokens).map_err(|e| e.to_string())?;
+                let token = super::rename::access_token(&tokens, &sink)?;
                 crate::notion::rename_page_title(&token, page_id, title).map_err(|e| e.to_string())
             };
-            sort_job::run(plan, &rename, &tx, &stop);
+            // The rename log is read afresh, once, as the job starts: what the screen
+            // showed when Sort was clicked may be minutes old.
+            let log = std::sync::OnceLock::<Result<crate::rename::Snapshot, String>>::new();
+            let guard = move |card: &CardPlan| -> Result<(), String> {
+                let log = log.get_or_init(|| super::rename::fresh_log(&guard_tokens, &guard_sink));
+                crate::rename::guard_write(log.as_ref().map_err(String::as_str), card.asset_type, Some(&card.page_id), &card.slug)
+            };
+            sort_job::run(plan, &rename, &guard, &tx, &stop);
         });
         self.sort.job = Some(Job {
             rx,
@@ -810,6 +820,13 @@ impl AppState {
                     let name = sort.name_of(card);
                     if let Err(problem) = sorting::slug::check(&name, &page_id, &named) {
                         let note = format!("{name}: {}", problem.message());
+                        if !blocked.contains(&note) {
+                            blocked.push(note);
+                        }
+                        continue;
+                    }
+                    if let Err(why) = self.check_rename_guard(card.asset_type, Some(&page_id), &name) {
+                        let note = format!("{name}: {why}");
                         if !blocked.contains(&note) {
                             blocked.push(note);
                         }
@@ -915,7 +932,13 @@ impl AppState {
             self.sort.names.remove(page_id);
             return;
         }
+        let guarded = self.check_rename_guard(card.asset_type, Some(page_id), &text);
         match sorting::slug::check(&text, page_id, &named) {
+            _ if guarded.is_err() => {
+                let state = self.sort.names.get_mut(page_id).unwrap();
+                state.error = guarded.err();
+                state.editing = true;
+            }
             Ok(()) => {
                 let state = self.sort.names.get_mut(page_id).unwrap();
                 state.error = None;

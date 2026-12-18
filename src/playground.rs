@@ -73,6 +73,18 @@ pub fn load_fixture(asset_type: &str) -> Result<AssetList> {
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
+/// The rename log admin would serve, from `<dir>\notion\renames.json` (same shape as
+/// `GET api/phase/renames`). No file means no renames.
+pub fn load_renames() -> Result<crate::rename::Response> {
+    let dir = dir().ok_or_else(|| anyhow!("not in a playground"))?;
+    let path = dir.join("notion").join("renames.json");
+    if !path.exists() {
+        return Ok(crate::rename::Response::default());
+    }
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
 fn save_fixture(asset_type: &str, list: &AssetList) -> Result<()> {
     let dir = dir().ok_or_else(|| anyhow!("not in a playground"))?;
     let path = fixture_path(dir, asset_type);
