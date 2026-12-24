@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Who issued the tokens below. Empty in configs older than 1.11.0, whose tokens are Auth0's.
+    #[serde(default)]
+    pub auth_issuer: String,
     #[serde(default)]
     pub auth_access_token: String,
     #[serde(default)]
@@ -88,6 +91,7 @@ fn default_open_notion_links_in_desktop_app() -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            auth_issuer: String::new(),
             auth_access_token: String::new(),
             auth_refresh_token: String::new(),
             auth_expires_at: None,
@@ -127,7 +131,7 @@ mod tests {
 
     #[test]
     fn a_debug_build_never_touches_the_installed_copys_config() {
-        // Sharing it means sharing Auth0's rotating refresh token, which logs the real
+        // Sharing it means sharing the rotating refresh token, which logs the real
         // app out from under whoever is using it.
         let name = super::config_path()
             .unwrap()
@@ -202,6 +206,30 @@ local_root = "C:\\PHASE"
     }
 
     #[test]
+    fn saving_refreshed_tokens_leaves_the_other_settings_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let cfg = super::Config {
+            auth_refresh_token: "spent".into(),
+            local_root: PathBuf::from(r"D:\elsewhere"),
+            ..Default::default()
+        };
+        super::save_to_path(&path, &cfg).unwrap();
+
+        let tokens = crate::auth::AuthTokens {
+            access_token: "access".into(),
+            refresh_token: "fresh".into(),
+            expires_at: Some(1),
+        };
+        super::save_tokens(&path, &tokens).unwrap();
+
+        let saved = super::load_from_path(&path).unwrap();
+        assert_eq!(saved.auth_refresh_token, "fresh");
+        assert_eq!(saved.auth_issuer, crate::auth::ISSUER);
+        assert_eq!(saved.local_root, PathBuf::from(r"D:\elsewhere"));
+    }
+
+    #[test]
     fn load_recovers_from_a_corrupted_primary_config_using_the_backup() {
         let temp = tempfile::tempdir().unwrap();
 
@@ -235,10 +263,10 @@ pub fn app_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Where settings and Auth0 tokens live.
+/// Where settings and login tokens live.
 ///
 /// Debug builds get their own file. They already talk to a different backend
-/// (`auth::phase_api_base_url`), but the sharp edge is the tokens: Auth0 rotates the
+/// (`auth::phase_api_base_url`), but the sharp edge is the tokens: the issuer rotates the
 /// refresh token on every use, so a developer's build and the installed copy sharing one
 /// file means whichever refreshes second presents a token the other already spent, gets a
 /// 403, and throws an unasked-for browser login at whoever is using the real app — which
@@ -288,6 +316,17 @@ pub fn load() -> Result<Config> {
 pub fn save(cfg: &Config) -> Result<()> {
     let path = config_path()?;
     save_to_path(&path, cfg)
+}
+
+/// Put new credentials in the saved config, leaving every other setting as it is on disk.
+pub fn save_tokens(path: &Path, tokens: &crate::auth::AuthTokens) -> Result<()> {
+    let mut cfg = if path.exists() {
+        load_from_path(path)?
+    } else {
+        Config::default()
+    };
+    crate::auth::apply_tokens(&mut cfg, tokens);
+    save_to_path(path, &cfg)
 }
 
 fn load_from_path(path: &Path) -> Result<Config> {

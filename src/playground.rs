@@ -50,7 +50,8 @@ pub fn apply_roots(config: &mut crate::config::Config) {
     config.prod_root = dir.join("Assets");
     config.local_root = dir.join("Local");
     config.archive_root = dir.join("Archive");
-    // Nothing here talks to Auth0, but the rest of PHASE wants a usable token to exist.
+    // Nothing here logs in, but the rest of PHASE wants a usable token to exist.
+    config.auth_issuer = crate::auth::ISSUER.into();
     config.auth_access_token = "playground".into();
     config.auth_refresh_token = "playground".into();
     config.auth_expires_at = Some(u64::MAX / 2);

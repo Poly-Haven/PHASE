@@ -47,7 +47,7 @@ The executable is produced at `target\debug\phase.exe`.
 .\target\debug\phase.exe
 ```
 
-On first launch, PHASE shows a login prompt; pressing **Log in** opens an Auth0 browser login and PHASE listens for the callback at `http://127.0.0.1:45873/callback`. PHASE stores Auth0 access/refresh tokens in `%APPDATA%\phase\config.toml`; it does not store a Notion API key. Debug builds use `config.debug.toml` so a development instance does not share tokens with an installed one.
+On first launch, PHASE shows a login prompt; pressing **Log in** opens a browser login at `id.polyhaven.com` and PHASE listens for the callback at `http://127.0.0.1:45873/callback`. PHASE stores access/refresh tokens in `%APPDATA%\phase\config.toml`; it does not store a Notion API key. Debug builds use `config.debug.toml` so a development instance does not share tokens with an installed one.
 
 Debug builds (default) call the local admin backend at `http://localhost:3001/`. Release builds (`cargo build --release`) call `https://admin.polyhaven.com/`. Logs are written to `%APPDATA%\phase\phase.log`.
 

@@ -369,20 +369,20 @@ pub struct PendingConflict {
 }
 
 pub struct StatusUpdateJob {
-    pub rx: Receiver<Result<Option<AuthTokens>, String>>,
+    pub rx: Receiver<Result<(), String>>,
     pub previous: Option<AssetStatus>,
     #[allow(dead_code)]
     pub requested: StatusOption,
 }
 
 pub struct TitleRenameJob {
-    pub rx: Receiver<Result<Option<AuthTokens>, String>>,
+    pub rx: Receiver<Result<(), String>>,
     /// The new title the rename was requested to set.
     pub new_title: String,
 }
 
 pub struct GpsUpdateJob {
-    pub rx: Receiver<Result<Option<AuthTokens>, String>>,
+    pub rx: Receiver<Result<(), String>>,
     pub coordinates: String,
 }
 
@@ -571,7 +571,7 @@ pub struct AppState {
     /// Asset renames made in admin, which PHASE follows.
     pub renames: rename::RenameState,
     pub gps_updates: HashMap<RowKey, GpsUpdateJob>,
-    pub notion_rx: HashMap<AssetType, Receiver<Result<(AssetList, Option<AuthTokens>), String>>>,
+    pub notion_rx: HashMap<AssetType, Receiver<Result<AssetList, String>>>,
     pub pending_conflict: Option<PendingConflict>,
     pub pending_verification_failure: Option<PendingVerificationFailure>,
     pub transfer_file_list_dialog: Option<TransferFileListDialog>,
@@ -839,7 +839,8 @@ fn thumbnail_cache_root() -> PathBuf {
 }
 
 impl AppState {
-    pub fn new(config: Config) -> Self {
+    pub fn new(mut config: Config) -> Self {
+        crate::auth::forget_foreign_tokens(&mut config);
         let last_run_version = config.last_run_version.clone();
         let selected_types = if config.last_asset_types.is_empty() {
             asset_types::from_labels(&[config.last_tab.clone()])
@@ -854,7 +855,7 @@ impl AppState {
         let current_type = selected_types.first().copied().unwrap_or(AssetType::Hdris);
         let author_filters = initial_author_filters(&config, &selected_types);
         let author_filter = author_filters.first().cloned().unwrap_or_default();
-        let auth_tokens = crate::auth::shared_tokens(&config);
+        let auth_tokens = crate::auth::shared_tokens(&config, crate::config::config_path().ok());
 
         let mut s = Self {
             current_type,
@@ -1314,12 +1315,10 @@ impl AppState {
         let tokens = self.auth_tokens.clone();
         let asset_type = t.api_type().to_string();
         thread::spawn(move || {
-            let res = (|| {
-                let (token, refreshed) = crate::auth::ensure_access_token_shared(&tokens)?;
-                let list = crate::notion::fetch_assets(&token, &asset_type)?;
-                Ok((list, refreshed))
-            })()
-            .map_err(|e: anyhow::Error| e.to_string());
+            let res = crate::auth::with_access_token(&tokens, |token| {
+                crate::notion::fetch_assets(token, &asset_type)
+            })
+            .map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
         self.notion_rx.insert(t, rx);
@@ -1790,7 +1789,7 @@ impl AppState {
             let res = crate::auth::login_with_pkce(|login| {
                 let _ = tx.send(AuthMsg::Started(login.clone()));
                 if let Err(err) = open::that(&login.auth_url) {
-                    log::warn!("Opening browser for Auth0 login failed: {err}");
+                    log::warn!("Opening the browser for login failed: {err}");
                 }
             });
             match res {
@@ -1946,6 +1945,8 @@ impl AppState {
 
     /// Drain asset API + job channels each frame.
     pub fn pump(&mut self, ctx: &egui::Context) {
+        self.pump_tokens();
+
         if let Some(res) = self
             .thumbnail_cleanup_rx
             .as_ref()
@@ -1963,9 +1964,9 @@ impl AppState {
                     self.auth_login = Some(login);
                 }
                 AuthMsg::Success(tokens) => {
-                    self.store_tokens(&tokens);
-                    self.refresh_logged_in_identity();
-                    if let Err(err) = crate::config::save(&self.config) {
+                    self.auth_tokens.set(&tokens);
+                    self.pump_tokens();
+                    if let Err(err) = self.save_config() {
                         self.error_banner = Some(format!("Failed to save login: {err}"));
                     }
                     self.auth_rx = None;
@@ -2073,7 +2074,7 @@ impl AppState {
                     self.apply_changelog(releases);
                     // Recorded only now, so an offline start tries again later
                     // rather than swallowing the notes.
-                    if let Err(err) = crate::config::save(&self.config) {
+                    if let Err(err) = self.save_config() {
                         log::warn!("Failed to record the version last run: {err}");
                     }
                 }
@@ -2124,15 +2125,7 @@ impl AppState {
                 self.notion_rx.remove(&t);
                 self.refreshing.remove(&t);
                 match res {
-                    Ok((list, tokens)) => {
-                        if let Some(tokens) = tokens {
-                            self.store_tokens(&tokens);
-                            self.refresh_logged_in_identity();
-                            if let Err(err) = crate::config::save(&self.config) {
-                                self.error_banner =
-                                    Some(format!("Failed to save refreshed login: {err}"));
-                            }
-                        }
+                    Ok(list) => {
                         if cursor_guard {
                             // Buffer — apply once the cursor has been idle for 2s.
                             self.pending_notion.insert(t, list);
@@ -2195,15 +2188,7 @@ impl AppState {
                     continue;
                 };
                 match res {
-                    Ok(tokens) => {
-                        if let Some(tokens) = tokens {
-                            self.store_tokens(&tokens);
-                            self.refresh_logged_in_identity();
-                            if let Err(err) = crate::config::save(&self.config) {
-                                self.error_banner =
-                                    Some(format!("Failed to save refreshed login: {err}"));
-                            }
-                        }
+                    Ok(()) => {
                         if let Some(AssetListState::Loaded(list)) =
                             self.assets_by_type.get(&key.asset_type)
                         {
@@ -2234,15 +2219,7 @@ impl AppState {
                     continue;
                 };
                 match res {
-                    Ok(tokens) => {
-                        if let Some(tokens) = tokens {
-                            self.store_tokens(&tokens);
-                            self.refresh_logged_in_identity();
-                            if let Err(err) = crate::config::save(&self.config) {
-                                self.error_banner =
-                                    Some(format!("Failed to save refreshed login: {err}"));
-                            }
-                        }
+                    Ok(()) => {
                         // Update the slug in the asset list to match the renamed title.
                         if let Some(AssetListState::Loaded(list)) =
                             self.assets_by_type.get_mut(&key.asset_type)
@@ -2277,14 +2254,7 @@ impl AppState {
             let Some(res) = res else { continue };
             let Some(job) = self.gps_updates.remove(&key) else { continue };
             match res {
-                Ok(tokens) => {
-                    if let Some(tokens) = tokens {
-                        self.store_tokens(&tokens);
-                        self.refresh_logged_in_identity();
-                        if let Err(err) = crate::config::save(&self.config) {
-                            self.error_banner = Some(format!("Failed to save refreshed login: {err}"));
-                        }
-                    }
+                Ok(()) => {
                     if let Some(AssetListState::Loaded(list)) = self.assets_by_type.get_mut(&key.asset_type) {
                         if let Some(asset) = list.assets.iter_mut().find(|asset| asset.slug == key.slug) {
                             asset.properties.insert("GPS".into(), serde_json::Value::String(job.coordinates));
@@ -2428,6 +2398,9 @@ impl AppState {
                 let kind = self.plan_jobs.remove(&k).unwrap().kind;
                 match result {
                     Err(e) => {
+                        if e.contains(crate::auth::AUTH_REQUIRED) {
+                            self.require_login(&format!("transferring {}", k.slug), &e);
+                        }
                         self.error_banner = Some(match e.strip_prefix(rename::REFUSED) {
                             Some(refusal) => refusal.to_string(),
                             None => format!("Plan failed for {}: {e}", k.slug),
@@ -2640,8 +2613,8 @@ impl AppState {
     /// Refresh who we show as signed in.
     ///
     /// The access token's own claims often lack a name (it is minted for the
-    /// PHASE API audience), leaving only the raw `auth0|…` user id — so show
-    /// that immediately, then ask Auth0's `/userinfo` for the real name on a
+    /// PHASE API audience), leaving only the raw user id — so show
+    /// that immediately, then ask the issuer's `/userinfo` for the real name on a
     /// background thread. That request used to run on the UI thread, which
     /// stalled the frame every time credentials were refreshed.
     pub fn refresh_logged_in_identity(&mut self) {
@@ -2669,14 +2642,20 @@ impl AppState {
         match result {
             Ok(identity) => self.logged_in_identity = Some(identity),
             // Keep the claims-derived identity we already showed.
-            Err(err) => log::debug!("Could not fetch the display name from Auth0: {err}"),
+            Err(err) => log::debug!("Could not fetch the display name: {err}"),
         }
     }
 
-    /// Persist refreshed credentials and share them with background workers.
-    fn store_tokens(&mut self, tokens: &AuthTokens) {
-        crate::auth::apply_tokens(&mut self.config, tokens);
-        self.auth_tokens.set(tokens);
+    /// Pick up credentials a background worker refreshed (and already saved).
+    fn pump_tokens(&mut self) {
+        if self.auth_tokens.copy_to(&mut self.config) {
+            self.refresh_logged_in_identity();
+        }
+    }
+
+    /// Every save goes through here, so none can put spent credentials back on disk.
+    pub fn save_config(&mut self) -> anyhow::Result<()> {
+        self.auth_tokens.save_config(&mut self.config)
     }
 
     /// Open the login prompt, recording why. Without this the prompt appeared
@@ -3164,7 +3143,7 @@ pub fn draw(state: &mut AppState, ctx: &egui::Context) {
         // Keep ticking while a browser login is in flight, and while the asset
         // fetch it triggers is running, so AuthMsg::Success is drained and the
         // post-login Notion refresh lands even if the window never lost and
-        // regained focus (e.g. a cached Auth0 session redirects instantly).
+        // regained focus (e.g. a cached login session redirects instantly).
         || state.auth_rx.is_some()
         || !state.notion_rx.is_empty()
         || !state.row_toasts.is_empty()

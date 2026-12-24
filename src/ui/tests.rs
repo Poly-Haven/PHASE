@@ -54,7 +54,7 @@ pub(super) fn test_state() -> super::AppState {
         token_input: String::new(),
         auth_login: None,
         auth_rx: None,
-        auth_tokens: crate::auth::shared_tokens(&Config::default()),
+        auth_tokens: crate::auth::shared_tokens(&Config::default(), None),
         identity_rx: None,
         logged_in_identity: None,
         settings_open: false,
@@ -378,6 +378,22 @@ fn selected_asset_types_combine_saved_author_filters_per_type() {
         vec!["Charlotte".to_string(), "Dario".to_string()]
     );
     assert_eq!(state.author_filter, "Charlotte");
+}
+
+#[test]
+fn a_login_saved_by_an_older_version_opens_the_prompt_at_startup() {
+    let _config_backup = ConfigBackup::capture();
+    let config = Config {
+        auth_access_token: "access".into(),
+        auth_refresh_token: "refresh".into(),
+        auth_expires_at: Some(u64::MAX / 2),
+        ..Default::default()
+    };
+
+    let state = super::AppState::new(config);
+
+    assert!(state.token_prompt_open);
+    assert!(!state.config.can_refresh_access_token());
 }
 
 #[test]
@@ -1140,15 +1156,15 @@ fn a_fetched_display_name_replaces_the_one_decoded_from_the_token() {
     let mut state = test_state();
     // What the token's own claims gave us: no name claim, so the raw user id.
     state.logged_in_identity = Some(crate::auth::LoggedInIdentity {
-        name: "auth0|abc123".into(),
-        user_id: "auth0|abc123".into(),
+        name: "user-abc123".into(),
+        user_id: "user-abc123".into(),
         role: "Admin".into(),
     });
 
     let (tx, rx) = channel();
     tx.send(Ok(crate::auth::LoggedInIdentity {
         name: "Greg".into(),
-        user_id: "auth0|abc123".into(),
+        user_id: "user-abc123".into(),
         role: "Admin".into(),
     }))
     .unwrap();
@@ -1167,8 +1183,8 @@ fn a_fetched_display_name_replaces_the_one_decoded_from_the_token() {
 fn a_failed_display_name_lookup_keeps_the_token_derived_identity() {
     let mut state = test_state();
     state.logged_in_identity = Some(crate::auth::LoggedInIdentity {
-        name: "auth0|abc123".into(),
-        user_id: "auth0|abc123".into(),
+        name: "user-abc123".into(),
+        user_id: "user-abc123".into(),
         role: "Admin".into(),
     });
 
@@ -1180,7 +1196,7 @@ fn a_failed_display_name_lookup_keeps_the_token_derived_identity() {
 
     assert_eq!(
         state.logged_in_identity.as_ref().map(|i| i.name.as_str()),
-        Some("auth0|abc123"),
+        Some("user-abc123"),
         "a failed lookup must not blank out the status bar"
     );
     assert!(state.identity_rx.is_none());
@@ -1228,6 +1244,49 @@ fn the_login_prompt_waits_to_be_asked_rather_than_opening_a_browser() {
         texts.iter().any(|t| t == "Log in"),
         "the prompt should offer a login button; got {texts:?}"
     );
+}
+
+#[test]
+fn credentials_refreshed_in_the_background_reach_the_config() {
+    let mut state = test_state();
+    state.auth_tokens.set(&crate::auth::AuthTokens {
+        access_token: "access".into(),
+        refresh_token: "rotated".into(),
+        expires_at: Some(1),
+    });
+
+    state.pump(&egui::Context::default());
+
+    assert_eq!(state.config.auth_refresh_token, "rotated");
+    assert_eq!(state.config.auth_issuer, crate::auth::ISSUER);
+}
+
+#[test]
+fn a_transfer_refused_for_want_of_a_login_opens_the_prompt() {
+    let mut state = test_state();
+    let key = super::RowKey {
+        asset_type: super::AssetType::Hdris,
+        slug: "meadow".into(),
+    };
+    let (tx, rx) = channel();
+    tx.send(Err(format!(
+        "{}PHASE could not read the rename log ({}: please log in)",
+        super::rename::REFUSED,
+        crate::auth::AUTH_REQUIRED
+    )))
+    .unwrap();
+    state.plan_jobs.insert(
+        key,
+        super::PlanJob {
+            rx,
+            kind: super::TransferKind::Push,
+            checking: true,
+        },
+    );
+
+    state.pump(&egui::Context::default());
+
+    assert!(state.token_prompt_open);
 }
 
 #[test]
@@ -1619,7 +1678,7 @@ fn idle_status_bar_shows_logged_in_identity() {
     let mut state = test_state();
     state.logged_in_identity = Some(crate::auth::LoggedInIdentity {
         name: "Ada".into(),
-        user_id: "auth0|abc123".into(),
+        user_id: "user-abc123".into(),
         role: "admin".into(),
     });
 
@@ -1635,7 +1694,7 @@ fn admin_role_detection_accepts_comma_separated_roles() {
     let mut state = test_state();
     state.logged_in_identity = Some(crate::auth::LoggedInIdentity {
         name: "Ada".into(),
-        user_id: "auth0|abc123".into(),
+        user_id: "user-abc123".into(),
         role: "Admin, Editor".into(),
     });
 
@@ -1932,7 +1991,7 @@ fn rename_in_admin_is_for_editors_and_admins_when_the_role_is_known() {
     ] {
         state.logged_in_identity = Some(crate::auth::LoggedInIdentity {
             name: "Ada".into(),
-            user_id: "auth0|abc123".into(),
+            user_id: "user-abc123".into(),
             role: role.into(),
         });
         assert_eq!(state.can_rename_in_admin(), allowed, "{role}");

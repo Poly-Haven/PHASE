@@ -5,12 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver};
 use std::thread;
 
 use super::table::{MsgKind, RowMsg, RowMsgAction};
 use super::{AppState, AssetListState, AssetType, RowKey};
-use crate::auth::{AuthTokens, SharedTokens};
+use crate::auth::SharedTokens;
 use crate::rename::{Conflict, Outcome, Snapshot, StaleCopy};
 
 /// How long a transfer waits for the rename log before refusing.
@@ -22,64 +22,27 @@ pub const REFUSED: &str = "\u{1}refused: ";
 /// Reads the log afresh and decides; see `AppState::prod_write_guard`.
 pub type WriteGuard = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
-type Fetch = Result<(Snapshot, Option<AuthTokens>), String>;
-
+#[derive(Default)]
 pub struct RenameState {
     /// The log as of the last successful fetch.
     pub snapshot: Option<Snapshot>,
     /// Why the last fetch failed. While set, the log cannot be trusted and writes are refused.
     pub error: Option<String>,
-    fetch_rx: Option<Receiver<Fetch>>,
+    fetch_rx: Option<Receiver<Result<Snapshot, String>>>,
     /// Local folders under an old name.
     pub stale: Vec<StaleCopy>,
     /// Local copies renamed but still carrying old file names.
     pub conflicts: Vec<Conflict>,
     /// Updates running, by page id.
     updates: HashMap<String, Receiver<Result<Outcome, String>>>,
-    /// Background threads that refresh the login send the new credentials here, for
-    /// `pump_renames` to save.
-    token_tx: Sender<AuthTokens>,
-    token_rx: Receiver<AuthTokens>,
-}
-
-impl Default for RenameState {
-    fn default() -> Self {
-        let (token_tx, token_rx) = channel();
-        Self {
-            snapshot: None,
-            error: None,
-            fetch_rx: None,
-            stale: Vec::new(),
-            conflicts: Vec::new(),
-            updates: HashMap::new(),
-            token_tx,
-            token_rx,
-        }
-    }
-}
-
-/// An access token for a background thread. When that refreshes the login, the new
-/// credentials go to `sink` so the UI thread saves them.
-pub fn access_token(tokens: &SharedTokens, sink: &Sender<AuthTokens>) -> Result<String, String> {
-    let (token, refreshed) =
-        crate::auth::ensure_access_token_shared(tokens).map_err(|err| format!("{err:#}"))?;
-    if let Some(refreshed) = refreshed {
-        let _ = sink.send(refreshed);
-    }
-    Ok(token)
 }
 
 /// The rename log read afresh, for a guard on a background thread.
-pub fn fresh_log(tokens: &SharedTokens, sink: &Sender<AuthTokens>) -> Result<Snapshot, String> {
-    let token = access_token(tokens, sink)?;
-    crate::rename::refresh_within(&token, None, FRESH_LOG_TIMEOUT).map_err(|err| format!("{err:#}"))
-}
-
-impl AppState {
-    /// A sender for background threads' refreshed credentials.
-    pub fn token_sink(&self) -> Sender<AuthTokens> {
-        self.renames.token_tx.clone()
-    }
+pub fn fresh_log(tokens: &SharedTokens) -> Result<Snapshot, String> {
+    crate::auth::with_access_token(tokens, |token| {
+        crate::rename::refresh_within(token, None, FRESH_LOG_TIMEOUT)
+    })
+    .map_err(|err| format!("{err:#}"))
 }
 
 impl RenameState {
@@ -134,12 +97,10 @@ impl AppState {
         let tokens = self.auth_tokens.clone();
         let previous = self.renames.snapshot.clone();
         thread::spawn(move || {
-            let res = (|| {
-                let (token, refreshed) = crate::auth::ensure_access_token_shared(&tokens)?;
-                let snapshot = crate::rename::refresh(&token, previous.as_ref())?;
-                Ok((snapshot, refreshed))
-            })()
-            .map_err(|e: anyhow::Error| e.to_string());
+            let res = crate::auth::with_access_token(&tokens, |token| {
+                crate::rename::refresh(token, previous.as_ref())
+            })
+            .map_err(|e| e.to_string());
             let _ = tx.send(res);
         });
         self.renames.fetch_rx = Some(rx);
@@ -176,17 +137,6 @@ impl AppState {
     }
 
     pub(super) fn pump_renames(&mut self) {
-        let mut refreshed = None;
-        while let Ok(tokens) = self.renames.token_rx.try_recv() {
-            refreshed = Some(tokens);
-        }
-        if let Some(tokens) = refreshed {
-            self.store_tokens(&tokens);
-            self.refresh_logged_in_identity();
-            if let Err(err) = crate::config::save(&self.config) {
-                self.error_banner = Some(format!("Failed to save refreshed login: {err}"));
-            }
-        }
         if let Some(res) = self
             .renames
             .fetch_rx
@@ -195,15 +145,7 @@ impl AppState {
         {
             self.renames.fetch_rx = None;
             match res {
-                Ok((snapshot, tokens)) => {
-                    if let Some(tokens) = tokens {
-                        self.store_tokens(&tokens);
-                        self.refresh_logged_in_identity();
-                        if let Err(err) = crate::config::save(&self.config) {
-                            self.error_banner =
-                                Some(format!("Failed to save refreshed login: {err}"));
-                        }
-                    }
+                Ok(snapshot) => {
                     self.renames.snapshot = Some(snapshot);
                     self.renames.error = None;
                     self.rescan_renames();
@@ -239,6 +181,9 @@ impl AppState {
                     );
                 }
                 Err(msg) => {
+                    if msg.contains(crate::auth::AUTH_REQUIRED) {
+                        self.require_login("updating a local copy", &msg);
+                    }
                     log::warn!("Updating the local copy of {page} failed: {msg}");
                     self.error_banner = Some(format!("Could not update the local copy: {msg}"));
                 }
@@ -306,10 +251,9 @@ impl AppState {
             }
         }
         let tokens = self.auth_tokens.clone();
-        let sink = self.token_sink();
         let (asset_type, slug) = (key.asset_type, key.slug.clone());
         Ok(Box::new(move || {
-            let log = fresh_log(&tokens, &sink);
+            let log = fresh_log(&tokens);
             crate::rename::guard_write(
                 log.as_ref().map_err(String::as_str),
                 asset_type,
@@ -359,11 +303,10 @@ impl AppState {
         let (tx, rx) = channel();
         let page = stale.page_id.clone();
         let tokens = self.auth_tokens.clone();
-        let sink = self.token_sink();
         thread::spawn(move || {
             let cancel = AtomicBool::new(false);
             // The log is read afresh first: the cached one may be minutes old.
-            let fresh = fresh_log(&tokens, &sink);
+            let fresh = fresh_log(&tokens);
             if let Err(why) =
                 crate::rename::guard_update(fresh.as_ref().map_err(String::as_str), &stale)
             {

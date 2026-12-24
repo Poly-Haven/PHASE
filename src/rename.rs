@@ -277,7 +277,7 @@ pub fn fetch(token: &str, since: u64, timeout: Duration) -> Result<Response> {
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
-        return Err(anyhow!("PHASE rename log error {status}: {text}"));
+        return Err(crate::auth::api_error("PHASE rename log", status, &text));
     }
     resp.json().context("parsing PHASE rename log")
 }

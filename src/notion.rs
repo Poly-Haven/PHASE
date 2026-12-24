@@ -143,7 +143,7 @@ pub fn fetch_assets(token: &str, asset_type: &str) -> Result<AssetList> {
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
-        return Err(anyhow!("PHASE asset API error {status}: {text}"));
+        return Err(crate::auth::api_error("PHASE asset API", status, &text));
     }
 
     let mut list: AssetList = resp.json().context("parsing PHASE asset response")?;
@@ -181,7 +181,7 @@ pub fn update_page_status(token: &str, page_id: &str, status: &StatusOption) -> 
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
-        return Err(anyhow!("PHASE asset API error {status}: {text}"));
+        return Err(crate::auth::api_error("PHASE asset API", status, &text));
     }
 
     let _: StatusUpdateResponse = resp.json().context("parsing PHASE status response")?;
@@ -210,7 +210,7 @@ pub fn rename_page_title(token: &str, page_id: &str, new_title: &str) -> Result<
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
-        return Err(anyhow!("PHASE asset title API error {status}: {text}"));
+        return Err(crate::auth::api_error("PHASE asset title API", status, &text));
     }
 
     Ok(())
@@ -245,7 +245,7 @@ pub fn set_page_gps_if_empty(token: &str, page_id: &str, coordinates: &str) -> R
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
-        return Err(anyhow!("PHASE asset GPS API error {status}: {text}"));
+        return Err(crate::auth::api_error("PHASE asset GPS API", status, &text));
     }
     Ok(())
 }

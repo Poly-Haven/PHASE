@@ -50,7 +50,7 @@ pub fn draw(state: &mut AppState, ui: &mut egui::Ui) {
             state.config.last_tab = state.current_type.label().to_string();
             state.config.last_asset_types = super::asset_types::labels(&state.selected_types);
             state.apply_author_filters_for_selected_types();
-            let _ = crate::config::save(&state.config);
+            let _ = state.save_config();
         }
 
         ui.separator();
@@ -76,7 +76,7 @@ pub fn draw(state: &mut AppState, ui: &mut egui::Ui) {
                 response.additive,
             );
             state.config.last_selected_status_groups = state.selected_status_groups.clone();
-            let _ = crate::config::save(&state.config);
+            let _ = state.save_config();
         }
 
         ui.separator();
@@ -120,7 +120,7 @@ pub fn draw(state: &mut AppState, ui: &mut egui::Ui) {
             });
         if state.author_filters != filters_before {
             state.persist_author_filters_for_selected_types();
-            let _ = crate::config::save(&state.config);
+            let _ = state.save_config();
         }
 
         draw_search_box(ui, state);

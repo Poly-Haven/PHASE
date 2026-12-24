@@ -5,12 +5,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use urlencoding::{decode, encode};
 
-pub const AUTH0_CLIENT_ID: &str = "26DJQIiBvq9Y4Ac3VZ0qeAbjdvYa9LEo";
-pub const AUTH0_DOMAIN: &str = "polyhavenadmin.eu.auth0.com";
-const AUTH0_SCOPE: &str = "openid profile email offline_access";
+/// Who signs people in. Stored next to the tokens, which are worthless to any other issuer.
+pub const ISSUER: &str = "https://id.polyhaven.com";
+const CLIENT_ID: &str = "phase";
+/// What the access token is for: admin's PHASE API. Without it the issuer hands out an opaque
+/// token that admin cannot verify.
+const RESOURCE: &str = "https://admin.polyhaven.com/api/phase";
+const SCOPE: &str = "openid profile email offline_access";
 const AUTH_CALLBACK_BIND_ADDR: &str = "127.0.0.1:45873";
 const AUTH_CALLBACK_URL: &str = "http://127.0.0.1:45873/callback";
 const AUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -58,23 +64,19 @@ pub(crate) struct TokenResponse {
 }
 
 pub fn authorization_url() -> String {
-    format!("https://{AUTH0_DOMAIN}/authorize")
+    format!("{ISSUER}/api/auth/oauth2/authorize")
 }
 
 pub fn token_url() -> String {
-    format!("https://{AUTH0_DOMAIN}/oauth/token")
+    format!("{ISSUER}/api/auth/oauth2/token")
 }
 
 pub fn callback_url() -> &'static str {
     AUTH_CALLBACK_URL
 }
 
-pub fn auth0_audience() -> &'static str {
-    "https://admin.polyhaven.com/api/phase"
-}
-
 pub fn userinfo_url() -> String {
-    format!("https://{AUTH0_DOMAIN}/userinfo")
+    format!("{ISSUER}/api/auth/oauth2/userinfo")
 }
 
 pub fn phase_api_base_url() -> &'static str {
@@ -137,24 +139,25 @@ pub fn exchange_authorization_code(
         .post(token_url())
         .form(&[
             ("grant_type", "authorization_code"),
-            ("client_id", AUTH0_CLIENT_ID),
+            ("client_id", CLIENT_ID),
+            ("resource", RESOURCE),
             ("code", code),
             ("redirect_uri", redirect_uri),
             ("code_verifier", code_verifier),
         ])
         .send()
-        .context("exchanging Auth0 authorization code")?;
+        .context("exchanging the authorization code")?;
 
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     if !status.is_success() {
         return Err(anyhow!(
-            "Authentication required: Auth0 authorization code exchange failed {status}: {text}"
+            "Authentication required: authorization code exchange failed {status}: {text}"
         ));
     }
 
     let token: TokenResponse =
-        serde_json::from_str(&text).context("parsing Auth0 authorization token")?;
+        serde_json::from_str(&text).context("parsing the authorization token")?;
     Ok(tokens_from_response(token, now_unix_seconds())?)
 }
 
@@ -164,11 +167,12 @@ pub fn refresh_access_token(refresh_token: &str) -> Result<AuthTokens> {
         .post(token_url())
         .form(&[
             ("grant_type", "refresh_token"),
-            ("client_id", AUTH0_CLIENT_ID),
+            ("client_id", CLIENT_ID),
+            ("resource", RESOURCE),
             ("refresh_token", refresh_token),
         ])
         .send()
-        .context("refreshing Auth0 access token")?;
+        .context("refreshing the access token")?;
 
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
@@ -181,7 +185,7 @@ pub fn refresh_access_token(refresh_token: &str) -> Result<AuthTokens> {
     }
 
     let token: TokenResponse =
-        serde_json::from_str(&text).context("parsing Auth0 refresh token")?;
+        serde_json::from_str(&text).context("parsing the refresh token")?;
     let mut tokens = tokens_from_response(token, now_unix_seconds())?;
     if tokens.refresh_token.is_empty() {
         tokens.refresh_token = refresh_token.to_string();
@@ -196,81 +200,166 @@ pub fn refresh_access_token(refresh_token: &str) -> Result<AuthTokens> {
 /// refresh request to guarantee that only one is ever in flight.
 #[derive(Debug)]
 pub struct TokenState {
-    tokens: std::sync::Mutex<AuthTokens>,
-    refreshing: std::sync::Mutex<()>,
+    /// Also held while the config file is written, so that an older copy of the
+    /// credentials can never be saved over a newer one.
+    tokens: Mutex<AuthTokens>,
+    refreshing: Mutex<()>,
+    /// The config file a refresh saves to. `None` keeps the credentials in memory.
+    config_path: Option<PathBuf>,
 }
 
 pub type SharedTokens = std::sync::Arc<TokenState>;
 
-pub fn shared_tokens(config: &crate::config::Config) -> SharedTokens {
+pub fn shared_tokens(
+    config: &crate::config::Config,
+    config_path: Option<PathBuf>,
+) -> SharedTokens {
     std::sync::Arc::new(TokenState {
-        tokens: std::sync::Mutex::new(AuthTokens {
-            access_token: config.auth_access_token.clone(),
-            refresh_token: config.auth_refresh_token.clone(),
-            expires_at: config.auth_expires_at,
-        }),
-        refreshing: std::sync::Mutex::new(()),
+        tokens: Mutex::new(tokens_in(config)),
+        refreshing: Mutex::new(()),
+        config_path,
     })
 }
 
 impl TokenState {
-    fn read(&self) -> AuthTokens {
+    fn lock(&self) -> std::sync::MutexGuard<'_, AuthTokens> {
         self.tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
     }
 
-    /// Replace the stored credentials (after a login or a refresh).
+    fn read(&self) -> AuthTokens {
+        self.lock().clone()
+    }
+
+    /// Replace the stored credentials after a login.
     pub fn set(&self, tokens: &AuthTokens) {
-        *self
-            .tokens
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = tokens.clone();
+        *self.lock() = tokens.clone();
     }
 
-    fn usable_access_token(&self) -> Option<String> {
+    /// Copy the current credentials into `config`. Returns whether they had changed.
+    pub fn copy_to(&self, config: &mut crate::config::Config) -> bool {
+        let tokens = self.lock();
+        let changed = *tokens != tokens_in(config);
+        if changed {
+            apply_tokens(config, &tokens);
+        }
+        changed
+    }
+
+    /// Save `config` with the current credentials in it, whatever it held before.
+    pub fn save_config(&self, config: &mut crate::config::Config) -> Result<()> {
+        let tokens = self.lock();
+        apply_tokens(config, &tokens);
+        crate::config::save(config)
+    }
+
+    /// Take on what refreshing with `spent` returned, and return what to use from now on.
+    ///
+    /// Saved before anyone uses it: `spent` is dead, so losing its replacement to a crash or a
+    /// failed request would sign the user out.
+    fn replace(&self, spent: &str, refreshed: AuthTokens) -> AuthTokens {
+        let mut tokens = self.lock();
+        if tokens.refresh_token != spent {
+            // A login finished while the refresh was in flight; it wins.
+            return tokens.clone();
+        }
+        if let Some(path) = &self.config_path {
+            if let Err(err) = crate::config::save_tokens(path, &refreshed) {
+                log::error!("Saving the refreshed login failed: {err:#}");
+            }
+        }
+        *tokens = refreshed.clone();
+        refreshed
+    }
+
+    /// A stored access token that is neither expired nor the one admin just `rejected`.
+    fn usable_access_token(&self, rejected: Option<&str>) -> Option<String> {
         let tokens = self.read();
         (!tokens.access_token.trim().is_empty()
-            && !access_token_expired(tokens.expires_at, now_unix_seconds()))
+            && !access_token_expired(tokens.expires_at, now_unix_seconds())
+            && rejected != Some(tokens.access_token.as_str()))
         .then_some(tokens.access_token)
+    }
+
+    /// Get a usable access token, refreshing once if there is none.
+    ///
+    /// Workers used to each hold their own copy of the credentials and refresh
+    /// independently, so an expiry made every in-flight fetch fire its own refresh
+    /// with the same refresh token — which the issuer can read as token reuse, and which
+    /// let a stale token overwrite a fresh one. Here the first caller takes the
+    /// `refreshing` lock and everyone else queues behind it, then re-checks and
+    /// reuses the token that caller fetched.
+    fn access_token(
+        &self,
+        rejected: Option<&str>,
+        refresh: &impl Fn(&str) -> Result<AuthTokens>,
+    ) -> Result<String> {
+        if let Some(token) = self.usable_access_token(rejected) {
+            return Ok(token);
+        }
+
+        let _refreshing = self
+            .refreshing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Someone else may have refreshed while we waited for the lock.
+        if let Some(token) = self.usable_access_token(rejected) {
+            return Ok(token);
+        }
+
+        let refresh_token = self.read().refresh_token;
+        if refresh_token.trim().is_empty() {
+            return Err(anyhow!("{AUTH_REQUIRED}: please log in"));
+        }
+
+        let refreshed = refresh(&refresh_token)?;
+        Ok(self.replace(&refresh_token, refreshed).access_token)
+    }
+
+    fn call<T>(
+        &self,
+        refresh: impl Fn(&str) -> Result<AuthTokens>,
+        request: impl Fn(&str) -> Result<T>,
+    ) -> Result<T> {
+        let token = self.access_token(None, &refresh)?;
+        match request(&token) {
+            Err(err) if err.is::<TokenRejected>() => log::info!("{err}; refreshing the login"),
+            result => return result,
+        }
+        let token = self.access_token(Some(&token), &refresh)?;
+        request(&token).map_err(|err| match err.is::<TokenRejected>() {
+            true => anyhow!("{AUTH_REQUIRED}: {err}"),
+            false => err,
+        })
     }
 }
 
-/// Get a usable access token, refreshing once if the current one has expired.
+/// Call admin's API with a usable access token.
 ///
-/// Workers used to each hold their own copy of the credentials and refresh
-/// independently, so an expiry made every in-flight fetch fire its own refresh
-/// with the same refresh token — which Auth0 can read as token reuse, and which
-/// let a stale token overwrite a fresh one. Here the first caller takes the
-/// `refreshing` lock and everyone else queues behind it, then re-checks and
-/// reuses the token that caller fetched.
-///
-/// Returns the access token, plus the new credentials when a refresh actually
-/// happened so the caller can persist them.
-pub fn ensure_access_token_shared(shared: &SharedTokens) -> Result<(String, Option<AuthTokens>)> {
-    if let Some(token) = shared.usable_access_token() {
-        return Ok((token, None));
+/// When admin answers 401 the token is refreshed and the call made once more; a second 401 is
+/// an "Authentication required" error, which opens the login prompt.
+pub fn with_access_token<T>(
+    shared: &TokenState,
+    request: impl Fn(&str) -> Result<T>,
+) -> Result<T> {
+    shared.call(refresh_access_token, request)
+}
+
+/// Admin answered 401: it does not accept the access token.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct TokenRejected(String);
+
+/// The error for a non-2xx answer from admin's PHASE API.
+pub fn api_error(api: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let message = format!("{api} error {status}: {body}");
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        TokenRejected(message).into()
+    } else {
+        anyhow!(message)
     }
-
-    let _refreshing = shared
-        .refreshing
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    // Someone else may have refreshed while we waited for the lock.
-    if let Some(token) = shared.usable_access_token() {
-        return Ok((token, None));
-    }
-
-    let refresh_token = shared.read().refresh_token;
-    if refresh_token.trim().is_empty() {
-        return Err(anyhow!("Authentication required: please log in"));
-    }
-
-    let refreshed = refresh_access_token(&refresh_token)?;
-    shared.set(&refreshed);
-    Ok((refreshed.access_token.clone(), Some(refreshed)))
 }
 
 /// Access tokens are treated as expired slightly early so a request can't be
@@ -296,7 +385,7 @@ struct TokenErrorResponse {
 ///
 /// Only a genuinely rejected grant means the stored credential is dead and the
 /// user has to log in again — those get the "Authentication required" prefix
-/// that opens the login prompt. Rate limits and Auth0 outages are transient, so
+/// that opens the login prompt. Rate limits and outages are transient, so
 /// they surface as an ordinary error and the next refresh simply retries.
 fn token_endpoint_error(context: &str, status: u16, body: &str) -> anyhow::Error {
     let parsed: TokenErrorResponse = serde_json::from_str(body).unwrap_or_default();
@@ -328,7 +417,25 @@ fn is_permanent_grant_failure(status: u16, error_code: Option<&str>) -> bool {
     }
 }
 
+fn tokens_in(config: &crate::config::Config) -> AuthTokens {
+    AuthTokens {
+        access_token: config.auth_access_token.clone(),
+        refresh_token: config.auth_refresh_token.clone(),
+        expires_at: config.auth_expires_at,
+    }
+}
+
+/// Sign out of any other issuer. Tokens saved before PHASE recorded one are Auth0's.
+pub fn forget_foreign_tokens(config: &mut crate::config::Config) {
+    if config.auth_issuer != ISSUER {
+        config.auth_access_token.clear();
+        config.auth_refresh_token.clear();
+        config.auth_expires_at = None;
+    }
+}
+
 pub fn apply_tokens(config: &mut crate::config::Config, tokens: &AuthTokens) {
+    config.auth_issuer = ISSUER.to_string();
     config.auth_access_token = tokens.access_token.clone();
     config.auth_refresh_token = tokens.refresh_token.clone();
     config.auth_expires_at = tokens.expires_at;
@@ -393,7 +500,7 @@ struct UserInfoResponse {
     email: Option<String>,
 }
 
-/// Look up the signed-in user's display name from Auth0.
+/// Look up the signed-in user's display name from the issuer.
 ///
 /// Our access tokens are minted for the PHASE API audience, so this can come
 /// back 401 depending on how the token was issued — in which case the caller
@@ -408,16 +515,16 @@ pub fn fetch_logged_in_identity(access_token: &str) -> Result<LoggedInIdentity> 
         .get(userinfo_url())
         .bearer_auth(access_token)
         .send()
-        .context("fetching Auth0 userinfo")?;
+        .context("fetching userinfo")?;
 
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     if !status.is_success() {
-        return Err(anyhow!("Auth0 userinfo request failed {status}: {text}"));
+        return Err(anyhow!("userinfo request failed {status}: {text}"));
     }
 
     let userinfo: UserInfoResponse =
-        serde_json::from_str(&text).context("parsing Auth0 userinfo response")?;
+        serde_json::from_str(&text).context("parsing the userinfo response")?;
     let name = first_non_empty_text(&[
         userinfo.name.as_deref(),
         userinfo.preferred_username.as_deref(),
@@ -448,8 +555,11 @@ fn first_non_empty_text(values: &[Option<&str>]) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// Starts every error that only a new login can fix.
+pub const AUTH_REQUIRED: &str = "Authentication required";
+
 pub fn is_auth_required_error(message: &str) -> bool {
-    message.starts_with("Authentication required")
+    message.starts_with(AUTH_REQUIRED)
 }
 
 pub(crate) fn tokens_from_response(token: TokenResponse, now: u64) -> Result<AuthTokens> {
@@ -457,7 +567,7 @@ pub(crate) fn tokens_from_response(token: TokenResponse, now: u64) -> Result<Aut
         return Err(anyhow!("{}", token.error_description.unwrap_or(error)));
     }
     if token.access_token.trim().is_empty() {
-        return Err(anyhow!("Auth0 response did not include an access token"));
+        return Err(anyhow!("the login response did not include an access token"));
     }
     Ok(AuthTokens {
         access_token: token.access_token,
@@ -469,12 +579,12 @@ pub(crate) fn tokens_from_response(token: TokenResponse, now: u64) -> Result<Aut
 fn build_authorization_url(code_verifier: &str, state: &str, redirect_uri: &str) -> String {
     let challenge = pkce_challenge(code_verifier);
     format!(
-        "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&audience={}&code_challenge={}&code_challenge_method=S256&state={}",
+        "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&resource={}&code_challenge={}&code_challenge_method=S256&state={}",
         authorization_url(),
-        encode(AUTH0_CLIENT_ID),
+        encode(CLIENT_ID),
         encode(redirect_uri),
-        encode(AUTH0_SCOPE),
-        encode(auth0_audience()),
+        encode(SCOPE),
+        encode(RESOURCE),
         encode(&challenge),
         encode(state),
     )
@@ -560,7 +670,7 @@ fn parse_callback_request(request: &str, expected_state: &str) -> Result<String>
             .get("error_description")
             .map(String::as_str)
             .unwrap_or(error);
-        bail!("Authentication required: Auth0 login failed: {description}");
+        bail!("Authentication required: login failed: {description}");
     }
     let state = params
         .get("state")
@@ -655,21 +765,22 @@ fn client() -> Result<reqwest::blocking::Client> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
     #[test]
-    fn auth0_pkce_flow_uses_public_phase_client_audience_and_localhost_callback() {
-        assert_eq!(AUTH0_CLIENT_ID, "26DJQIiBvq9Y4Ac3VZ0qeAbjdvYa9LEo");
-        assert_eq!(AUTH0_DOMAIN, "polyhavenadmin.eu.auth0.com");
-        assert_eq!(auth0_audience(), "https://admin.polyhaven.com/api/phase");
-        assert_eq!(AUTH0_SCOPE, "openid profile email offline_access");
+    fn pkce_flow_uses_public_phase_client_resource_and_localhost_callback() {
+        assert_eq!(ISSUER, "https://id.polyhaven.com");
+        assert_eq!(CLIENT_ID, "phase");
+        assert_eq!(RESOURCE, "https://admin.polyhaven.com/api/phase");
+        assert_eq!(SCOPE, "openid profile email offline_access");
         assert_eq!(
             authorization_url(),
-            "https://polyhavenadmin.eu.auth0.com/authorize"
+            "https://id.polyhaven.com/api/auth/oauth2/authorize"
         );
         assert_eq!(
             token_url(),
-            "https://polyhavenadmin.eu.auth0.com/oauth/token"
+            "https://id.polyhaven.com/api/auth/oauth2/token"
         );
         assert_eq!(callback_url(), "http://127.0.0.1:45873/callback");
     }
@@ -683,15 +794,15 @@ mod tests {
     }
 
     #[test]
-    fn authorization_url_contains_pkce_and_phase_api_audience() {
+    fn authorization_url_contains_pkce_and_phase_api_resource() {
         let url = build_authorization_url("verifier", "state value", callback_url());
 
-        assert!(url.starts_with("https://polyhavenadmin.eu.auth0.com/authorize?"));
+        assert!(url.starts_with("https://id.polyhaven.com/api/auth/oauth2/authorize?"));
         assert!(url.contains("response_type=code"));
-        assert!(url.contains("client_id=26DJQIiBvq9Y4Ac3VZ0qeAbjdvYa9LEo"));
+        assert!(url.contains("client_id=phase&"));
         assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A45873%2Fcallback"));
         assert!(url.contains("scope=openid%20profile%20email%20offline_access"));
-        assert!(url.contains("audience=https%3A%2F%2Fadmin.polyhaven.com%2Fapi%2Fphase"));
+        assert!(url.contains("resource=https%3A%2F%2Fadmin.polyhaven.com%2Fapi%2Fphase"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("state=state%20value"));
     }
@@ -769,7 +880,7 @@ mod tests {
     fn a_userinfo_failure_does_not_look_like_a_dead_session() {
         // Only a rejected *grant* should open the login prompt; failing to look
         // up a display name must not.
-        let err = anyhow!("Auth0 userinfo request failed 401 Unauthorized: Unauthorized");
+        let err = anyhow!("userinfo request failed 401 Unauthorized: Unauthorized");
         assert!(!is_auth_required_error(&err.to_string()));
     }
 
@@ -790,15 +901,15 @@ mod tests {
     #[test]
     fn logged_in_identity_uses_user_id_when_no_name_claim_is_present() {
         let payload = serde_json::json!({
-            "sub": "auth0|abc123",
+            "sub": "user-abc123",
             "role": "editor",
         });
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
         let token = format!("header.{payload}.signature");
 
         let identity = logged_in_identity(&token).unwrap();
-        assert_eq!(identity.name, "auth0|abc123");
-        assert_eq!(identity.user_id, "auth0|abc123");
+        assert_eq!(identity.name, "user-abc123");
+        assert_eq!(identity.user_id, "user-abc123");
         assert_eq!(identity.role, "editor");
     }
 
@@ -842,33 +953,228 @@ mod tests {
     }
 
     fn shared(access_token: &str, refresh_token: &str, expires_at: Option<u64>) -> SharedTokens {
-        shared_tokens(&crate::config::Config {
+        shared_saving_to(None, access_token, refresh_token, expires_at)
+    }
+
+    fn shared_saving_to(
+        path: Option<PathBuf>,
+        access_token: &str,
+        refresh_token: &str,
+        expires_at: Option<u64>,
+    ) -> SharedTokens {
+        let config = crate::config::Config {
             auth_access_token: access_token.into(),
             auth_refresh_token: refresh_token.into(),
             auth_expires_at: expires_at,
             ..Default::default()
-        })
+        };
+        shared_tokens(&config, path)
+    }
+
+    fn tokens(access_token: &str, refresh_token: &str) -> AuthTokens {
+        AuthTokens {
+            access_token: access_token.into(),
+            refresh_token: refresh_token.into(),
+            expires_at: in_an_hour(),
+        }
+    }
+
+    fn in_an_hour() -> Option<u64> {
+        Some(now_unix_seconds() + 3600)
+    }
+
+    fn rejected() -> anyhow::Error {
+        api_error("test API", reqwest::StatusCode::UNAUTHORIZED, "no")
+    }
+
+    fn saved_refresh_token(path: &std::path::Path) -> String {
+        let config: crate::config::Config =
+            toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(config.auth_issuer, ISSUER);
+        config.auth_refresh_token
     }
 
     #[test]
-    fn a_valid_shared_token_is_reused_without_contacting_auth0() {
-        // Comfortably beyond the early-expiry buffer.
-        let tokens = shared("still-good", "refresh", Some(now_unix_seconds() + 3600));
+    fn tokens_from_another_issuer_or_none_count_as_signed_out() {
+        for issuer in ["", "https://polyhavenadmin.eu.auth0.com"] {
+            let mut config = crate::config::Config {
+                auth_issuer: issuer.into(),
+                auth_access_token: "access".into(),
+                auth_refresh_token: "refresh".into(),
+                auth_expires_at: in_an_hour(),
+                ..Default::default()
+            };
+            forget_foreign_tokens(&mut config);
+            assert!(!config.has_access_token() && !config.can_refresh_access_token());
+            assert_eq!(config.auth_expires_at, None);
+        }
+    }
 
-        let (token, refreshed) = ensure_access_token_shared(&tokens).unwrap();
+    #[test]
+    fn tokens_from_our_issuer_survive_a_restart() {
+        let mut config = crate::config::Config::default();
+        apply_tokens(&mut config, &tokens("access", "refresh"));
+        forget_foreign_tokens(&mut config);
+        assert!(config.has_access_token() && config.can_refresh_access_token());
+    }
+
+    #[test]
+    fn a_401_is_refreshed_and_retried_once_with_the_new_login_already_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let state = shared_saving_to(Some(path.clone()), "old", "refresh-1", in_an_hour());
+        let seen = Mutex::new(Vec::new());
+
+        let answer = state.call(
+            |spent| {
+                assert_eq!(spent, "refresh-1");
+                Ok(tokens("new", "refresh-2"))
+            },
+            |token| {
+                seen.lock().unwrap().push(token.to_string());
+                if token == "old" {
+                    return Err(rejected());
+                }
+                assert_eq!(saved_refresh_token(&path), "refresh-2");
+                Ok("assets")
+            },
+        );
+
+        assert_eq!(answer.unwrap(), "assets");
+        assert_eq!(*seen.lock().unwrap(), ["old", "new"]);
+    }
+
+    #[test]
+    fn a_second_401_asks_for_a_login_instead_of_trying_again() {
+        let state = shared("old", "refresh-1", in_an_hour());
+        let (refreshes, calls) = (AtomicUsize::new(0), AtomicUsize::new(0));
+
+        let err = state
+            .call(
+                |_| {
+                    refreshes.fetch_add(1, Ordering::SeqCst);
+                    Ok(tokens("new", "refresh-2"))
+                },
+                |_| -> Result<()> {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(rejected())
+                },
+            )
+            .unwrap_err();
+
+        assert!(is_auth_required_error(&err.to_string()), "{err}");
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_401_that_cannot_be_refreshed_asks_for_a_login_only_when_the_grant_is_dead() {
+        let failing = |status, body: &'static str| {
+            shared("old", "refresh-1", in_an_hour())
+                .call(
+                    |_| Err(token_endpoint_error("token refresh", status, body)),
+                    |_| -> Result<()> { Err(rejected()) },
+                )
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(is_auth_required_error(&failing(400, r#"{"error":"invalid_grant"}"#)));
+        assert!(!is_auth_required_error(&failing(503, "")));
+    }
+
+    #[test]
+    fn only_a_401_is_retried() {
+        let state = shared("good", "refresh-1", in_an_hour());
+        for status in [403, 404, 500] {
+            let err = state
+                .call(
+                    |_| panic!("must not refresh"),
+                    |_| -> Result<()> {
+                        let status = reqwest::StatusCode::from_u16(status).unwrap();
+                        Err(api_error("test API", status, "no"))
+                    },
+                )
+                .unwrap_err();
+            assert!(!is_auth_required_error(&err.to_string()));
+        }
+    }
+
+    #[test]
+    fn requests_rejected_together_share_one_refresh() {
+        let state = shared("old", "refresh-1", in_an_hour());
+        let refreshes = AtomicUsize::new(0);
+        let all_rejected = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    state
+                        .call(
+                            |_| {
+                                refreshes.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(50));
+                                Ok(tokens("new", "refresh-2"))
+                            },
+                            |token| {
+                                if token == "old" {
+                                    all_rejected.wait();
+                                    return Err(rejected());
+                                }
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_login_finished_during_a_refresh_is_not_overwritten_by_it() {
+        let state = shared("expired", "refresh-1", Some(0));
+        let token = state
+            .access_token(None, &|_: &str| {
+                state.set(&tokens("from-login", "login-refresh"));
+                Ok(tokens("from-refresh", "refresh-2"))
+            })
+            .unwrap();
+        assert_eq!(token, "from-login");
+        assert_eq!(state.read().refresh_token, "login-refresh");
+    }
+
+    #[test]
+    fn a_config_holding_spent_credentials_is_brought_up_to_date() {
+        let state = shared("old", "refresh-1", Some(0));
+        let mut config = crate::config::Config::default();
+        assert!(state.copy_to(&mut config));
+        assert!(!state.copy_to(&mut config), "nothing new");
+
+        state
+            .access_token(None, &|_: &str| Ok(tokens("new", "refresh-2")))
+            .unwrap();
+        assert!(state.copy_to(&mut config));
+        assert_eq!(config.auth_refresh_token, "refresh-2");
+    }
+
+    #[test]
+    fn a_valid_shared_token_is_reused_without_a_refresh() {
+        // Comfortably beyond the early-expiry buffer.
+        let tokens = shared("still-good", "refresh", in_an_hour());
+
+        let token = tokens
+            .access_token(None, &|_: &str| {
+                panic!("an unexpired token must not trigger a refresh")
+            })
+            .unwrap();
 
         assert_eq!(token, "still-good");
-        assert!(
-            refreshed.is_none(),
-            "an unexpired token must not trigger a refresh"
-        );
     }
 
     #[test]
     fn without_a_refresh_token_the_user_is_asked_to_log_in() {
         let tokens = shared("", "", None);
 
-        let err = ensure_access_token_shared(&tokens).unwrap_err();
+        let err = with_access_token(&tokens, |_| Ok(())).unwrap_err();
 
         assert!(is_auth_required_error(&err.to_string()));
     }
@@ -888,8 +1194,8 @@ mod tests {
         tokens.set(&updated);
         assert_eq!(tokens.read().access_token, "from-login");
         assert_eq!(
-            ensure_access_token_shared(&tokens).unwrap(),
-            ("from-login".into(), None),
+            with_access_token(&tokens, |token| Ok(token.to_string())).unwrap(),
+            "from-login",
             "the freshly stored token should be used without refreshing"
         );
 

@@ -131,12 +131,12 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let mut cfg = self.state.config.clone();
+        let cfg = &mut self.state.config;
         if let Some(size) = self.last_window_size {
             cfg.window_size = Some([size.x, size.y]);
         }
         cfg.window_pos = self.last_window_pos.map(|p| [p.x, p.y]);
-        let _ = config::save(&cfg);
+        let _ = self.state.save_config();
 
         // A verified file whose manifest entry never reached the NAS is copied off the card
         // all over again next run, so this has to happen before the process goes. It comes

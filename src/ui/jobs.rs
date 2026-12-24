@@ -180,12 +180,10 @@ pub fn start_status_update(
     let page_id = page_id.to_string();
     let requested_for_thread = requested.clone();
     thread::spawn(move || {
-        let res = (|| {
-            let (token, refreshed) = crate::auth::ensure_access_token_shared(&tokens)?;
-            crate::notion::update_page_status(&token, &page_id, &requested_for_thread)?;
-            Ok(refreshed)
-        })()
-        .map_err(|e: anyhow::Error| e.to_string());
+        let res = crate::auth::with_access_token(&tokens, |token| {
+            crate::notion::update_page_status(token, &page_id, &requested_for_thread)
+        })
+        .map_err(|e| e.to_string());
         let _ = tx.send(res);
     });
     state.status_updates.insert(
@@ -208,12 +206,10 @@ pub fn start_title_rename(state: &mut AppState, key: &RowKey, page_id: &str, new
     let new_title_str = new_title.to_string();
     let new_title_for_job = new_title_str.clone();
     thread::spawn(move || {
-        let res = (|| {
-            let (token, refreshed) = crate::auth::ensure_access_token_shared(&tokens)?;
-            crate::notion::rename_page_title(&token, &page_id, &new_title_str)?;
-            Ok(refreshed)
-        })()
-        .map_err(|e: anyhow::Error| e.to_string());
+        let res = crate::auth::with_access_token(&tokens, |token| {
+            crate::notion::rename_page_title(token, &page_id, &new_title_str)
+        })
+        .map_err(|e| e.to_string());
         let _ = tx.send(res);
     });
     state.title_renames.insert(
@@ -235,12 +231,10 @@ pub fn start_gps_update(state: &mut AppState, key: &RowKey, page_id: &str, coord
     let coordinates = coordinates.to_string();
     let for_thread = coordinates.clone();
     thread::spawn(move || {
-        let res = (|| {
-            let (token, refreshed) = crate::auth::ensure_access_token_shared(&tokens)?;
-            crate::notion::set_page_gps_if_empty(&token, &page_id, &for_thread)?;
-            Ok(refreshed)
-        })()
-        .map_err(|e: anyhow::Error| e.to_string());
+        let res = crate::auth::with_access_token(&tokens, |token| {
+            crate::notion::set_page_gps_if_empty(token, &page_id, &for_thread)
+        })
+        .map_err(|e| e.to_string());
         let _ = tx.send(res);
     });
     state

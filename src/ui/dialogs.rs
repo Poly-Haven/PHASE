@@ -110,7 +110,7 @@ pub fn token_prompt(state: &mut AppState, ctx: &egui::Context) {
             if let Some(login) = &state.auth_login {
                 ui.label("A browser window should open. If it does not, visit:");
                 ui.hyperlink(&login.auth_url);
-                ui.label("After login, Auth0 will redirect back to:");
+                ui.label("After login, the browser will return to:");
                 ui.monospace(&login.redirect_uri);
                 ui.label("PHASE will continue automatically when the browser login finishes.");
             } else if state.auth_rx.is_some() {
@@ -235,7 +235,7 @@ pub fn settings(state: &mut AppState, ctx: &egui::Context) {
             std::path::PathBuf::from(state.settings_affinity_path_input.trim());
         state.config.open_notion_links_in_desktop_app =
             state.settings_open_notion_links_in_desktop_app;
-        if let Err(e) = crate::config::save(&state.config) {
+        if let Err(e) = state.save_config() {
             state.error_banner = Some(format!("Failed to save config: {e}"));
         } else {
             state.settings_open = false;
